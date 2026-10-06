@@ -10,9 +10,29 @@ const userSchema = new mongoose.Schema(
       trim: true,
       lowercase: true
     },
+    /** Gmail-normalized key (dots/+tags stripped) for alias-safe lookups */
+    emailCanonical: {
+      type: String,
+      trim: true,
+      lowercase: true,
+      index: true
+    },
     password: {
       type: String,
-      required: true
+      required: function () {
+        return !this.googleId;
+      }
+    },
+    googleId: {
+      type: String,
+      sparse: true,
+      unique: true,
+      trim: true
+    },
+    authProvider: {
+      type: String,
+      enum: ['local', 'google'],
+      default: 'local'
     },
     role: {
       type: String,
@@ -63,6 +83,12 @@ const userSchema = new mongoose.Schema(
     emailVerificationExpires: {
       type: Date
     },
+    passwordResetToken: {
+      type: String
+    },
+    passwordResetExpires: {
+      type: Date
+    },
     isActive: {
       type: Boolean,
       default: true
@@ -82,9 +108,9 @@ const userSchema = new mongoose.Schema(
   }
 );
 
-// Hash password before saving
+// Hash password before saving (skip Google-only accounts with no password)
 userSchema.pre('save', async function (next) {
-  if (!this.isModified('password')) return next();
+  if (!this.isModified('password') || !this.password) return next();
 
   try {
     const salt = await bcrypt.genSalt(10);
@@ -97,7 +123,11 @@ userSchema.pre('save', async function (next) {
 
 // Method to compare password
 userSchema.methods.comparePassword = async function (candidatePassword) {
+  if (!this.password) return false;
   return bcrypt.compare(candidatePassword, this.password);
 };
+
+userSchema.index({ role: 1, createdAt: -1 });
+userSchema.index({ role: 1, isActive: 1 });
 
 module.exports = mongoose.model('User', userSchema);

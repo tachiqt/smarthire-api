@@ -1,0 +1,264 @@
+
+
+D. USER MANUAL 
+This comprehensive user manual provides detailed instructions on the proper use of 
+IntelliHire,  a  web-based  job  portal  platform  designed  to  optimize  the  recruitment  and 
+application  process  for  PESO  of  City  of  Sto.  Tomas.  Developed  to  provide  an  efficient, 
+transparent, and user-friendly hiring experience, IntelliHire connects qualified candidates 
+with the right opportunities through AI-enhanced job matching and assessment tools. 
+Applicants 
+ 
+Step 1: 
+The  applicants  are  required  to  log  in  using  their  account  to  be  able  to  access  the 
+website.  If  they  already  have  an  account,  they  can  proceed  by  entering  their  login 
+credentials. New users are required to sign up by filling in basic information such as first 
+name,  last  name,  email,  phone  number, gender,  date  of  birth,  address,  password,  and 
+confirm password to create an account. Once registered, they can log in to start using the 
+application. The system ensures that all required fields are completed before allowing the 
+sign-up process to proceed. Any errors during login or sign-up, such as incorrect passwords 
+or missing information, will trigger helpful error messages. 
+ 
+ 
+ 
+ 
+ 
+ 
+  
+Step 2:  
+After creating an account, applicants need to verify the account on their given email 
+address, where they must click verify in email sent by the system to gain access.  
+ 
+ 
+
+ 
+ 
+ 
+Step 3: 
+Once logged in, applicants are taken to the profile section. Here, they can explore 
+various  sections  and  functionalities  of  IntelliHire  such  as  checking  and  completing  their 
+personal information in the profile; find jobs ; accessing their personal dashboard ; tracking 
+their  job  applications  ;  upload  necessary  documents;  browsing  job  recommendations  ; 
+download documents templates and Logout sections. 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+Step 4: 
+To complete your profile, click “Edit Profile”, then fill in the Professional Summary, 
+Work Experience, and Education sections, and upload your documents. 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+
+Step 5: 
+ Before heading into a job application, it is important to upload necessary documents, 
+applicants  can  navigate  to  the  document  section  where  they  can  upload  a  Personal  Data 
+Sheet and resume. Documents should be in PDF format to be uploaded. 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+Step 6: 
+To browse for a job, you can either browse through the Find Jobs section or go to 
+the Job Recommendations section, where available positions are filtered and analyzed by 
+AI based on the documents you’ve uploaded. 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+
+Step 7: 
+To apply for a job, select a job you want to apply for and click apply now and then 
+check  your  application  information,  documentation  and  insert  a  cover  letter  and  click 
+submit. 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+
+Step 8: 
+To track the progress of your application, go to the “My Application” section. Select 
+the dropdown button for the application you want to view, and check whether its status is 
+Applied, Screening, Interview, Offered, Hired, Rejected, or Withdrawn. 
+ 
+ 
+ 
+ 
+ 
+ 
+  
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+
+Admin Manual 
+Step 1: 
+The admin is required to log in using their account to be able to access the website. 
+Once logged in, they can start using the application. The system ensures that all required 
+fields are completed before allowing the login process to proceed. Any errors during login 
+such as incorrect passwords or missing information will trigger helpful error messages. 
+ 
+Step 2: 
+Once  logged  in,  admin  is  taken  to  the  dashboard  section.  Here,  they  can  explore 
+various  sections  and  admin  functionalities  of  IntelliHire  such  as  creating  job  posts; 
+inserting companies; track job applicants; view applicant ranking; banner management; the 
+analytics; report creation and Logout sections. 
+ 
+ 
+ 
+  
+ 
+ 
+ 
+ 
+Step 3: 
+To create job posts, select the “Create Job Posting” button on the top right corner. 
+Once clicked, the admin can fill out the form below to create a new job posting such as 
+basic info, job details, requirements, scoring and settings. 
+ 
+ 
+ 
+ 
+ 
+
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+Step 4: 
+ To  view  job  applications  submitted  by  applicants,  the  admin  can  navigate  to  the 
+Applicant Ranking section and select a specific job posting. The system will then display 
+an  AI-enhanced  ranking  list,  showing  applicants  scored  and  ranked  based  on  the  job 
+requirements or the company’s configured criteria with action to view the ranking details, 
+ATS Compliant Resume, update application status, and manually adjust the ranking. 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+
+Step 5:  
+To add a company, select the “Add Company” button on the top right corner. Once 
+clicked, fill out the form with necessary information such as company name, description, 
+logo  URL,  address,  street,  city,  province,  zip  code,  contact  information,  email,  phone, 
+website, select whether it is a government agency and the necessary documents for further 
+verification. 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+Step 6: 
+In   the   report   creation   section,   the   Reports   &   Analytics   module   provides 
+administrators with an overview of applicant and job statistics, helping track recruitment 
+performance, applicant demographics, and system health. To export all report just click the 
+top right corner button “Export All Reports” and it will automatically download. 
+ 
+ 
+ 
+ 
+ 
+ 
+
+Step 7: 
+ To  create  a  new  banner  in  the  Banner  Management  Module,  go  to  the  Banner 
+Management page, click the “Create” tab at the top, and fill out all required fields including 
+Banner Title, Link URL, Description, Banner Image, Position, Priority, Target Audience, 
+Category,  Tags,  Start  Date,  and  End  Date.  Once  all  details  are  entered,  review  the 
+information carefully and click “Create Banner” to publish the banner across the IntelliHire 
+platform. 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 

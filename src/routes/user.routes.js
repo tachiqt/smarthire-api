@@ -7,6 +7,15 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const PDSParser = require('../services/pds-parser.service');
+const {
+  persistMulterFileToR2,
+  resolveStoredUrl,
+  deleteStoredFile
+} = require('../utils/r2Storage');
+const {
+  createImageFileFilter,
+  normalizeImageUpload
+} = require('../utils/imageUpload');
 
 // Configure multer for profile picture uploads
 const storage = multer.diskStorage({
@@ -26,20 +35,9 @@ const storage = multer.diskStorage({
 const upload = multer({
   storage,
   limits: {
-    fileSize: 2 * 1024 * 1024 // 2MB limit
+    fileSize: 5 * 1024 * 1024 // 5MB — HEIC/iPhone photos
   },
-  fileFilter: (req, file, cb) => {
-    const allowedTypes = ['image/jpeg', 'image/png', 'image/gif'];
-    if (allowedTypes.includes(file.mimetype)) {
-      cb(null, true);
-    } else {
-      cb(
-        new Error(
-          'Invalid file type. Only JPEG, PNG and GIF images are allowed.'
-        )
-      );
-    }
-  }
+  fileFilter: createImageFileFilter()
 });
 
 // Configure multer for PDS uploads
@@ -137,11 +135,28 @@ router.put(
         }
       });
 
+      // Never persist base64 avatars in Firestore (1MB field limit).
+      // Avatars must go through POST /users/profile/picture → GCS.
+      if (
+        typeof updates.profilePicture === 'string' &&
+        (updates.profilePicture.startsWith('data:') ||
+          updates.profilePicture.length > 2048)
+      ) {
+        return res.status(400).json({
+          message:
+            'Profile photos must be uploaded as an image file, not embedded data. Use the photo upload control and save again.'
+        });
+      }
+
       const user = await User.findByIdAndUpdate(
         req.user._id,
         { $set: updates },
         { new: true, runValidators: true }
       ).select('-password');
+
+      if (!user) {
+        return res.status(404).json({ message: 'User not found' });
+      }
 
       res.json(user);
     } catch (error) {
@@ -155,7 +170,7 @@ router.put(
 // Upload profile picture
 router.post(
   '/profile/picture',
-  [auth, upload.single('picture')],
+  [auth, upload.single('picture'), normalizeImageUpload(), persistMulterFileToR2('profiles')],
   async (req, res) => {
     try {
       if (!req.file) {
@@ -166,23 +181,16 @@ router.post(
 
       // Delete old profile picture if exists
       if (user.profilePicture) {
-        const oldPicturePath = path.join(
-          __dirname,
-          '../../',
-          user.profilePicture
-        );
-        if (fs.existsSync(oldPicturePath)) {
-          fs.unlinkSync(oldPicturePath);
-        }
+        await deleteStoredFile(user.profilePicture);
       }
 
-      user.profilePicture = req.file.path;
+      user.profilePicture = resolveStoredUrl(req.file);
       await user.save();
 
       res.json({ profilePicture: user.profilePicture });
     } catch (error) {
       // Clean up uploaded file if update fails
-      if (req.file) {
+      if (req.file && req.file.path && fs.existsSync(req.file.path)) {
         fs.unlinkSync(req.file.path);
       }
       res.status(500).json({
@@ -196,7 +204,12 @@ router.post(
 // Upload PDS PDF
 router.post(
   '/profile/pds',
-  [auth, authorize('applicant'), pdsUpload.single('pds')],
+  [
+    auth,
+    authorize('applicant'),
+    pdsUpload.single('pds'),
+    persistMulterFileToR2('pds')
+  ],
   async (req, res) => {
     try {
       if (!req.file) {
@@ -205,14 +218,11 @@ router.post(
       const user = await User.findById(req.user._id);
       // Delete old PDS file if exists
       if (user.pdsFile) {
-        const oldPdsPath = path.join(__dirname, '../../', user.pdsFile);
-        if (fs.existsSync(oldPdsPath)) {
-          fs.unlinkSync(oldPdsPath);
-        }
+        await deleteStoredFile(user.pdsFile);
       }
-      user.pdsFile = req.file.path;
+      user.pdsFile = resolveStoredUrl(req.file);
       await user.save();
-      // Parse the uploaded PDS PDF
+      // Parse the uploaded PDS PDF from local disk copy
       const parser = new PDSParser(req.file.path);
       let parsedData = null;
       try {
@@ -224,7 +234,7 @@ router.post(
       }
       res.json({ pdsFile: user.pdsFile, parsed: parsedData });
     } catch (error) {
-      if (req.file) {
+      if (req.file && req.file.path && fs.existsSync(req.file.path)) {
         fs.unlinkSync(req.file.path);
       }
       res

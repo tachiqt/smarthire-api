@@ -1,8 +1,8 @@
-# Email Setup Guide for InteliHire
+# Email Setup Guide for SmartHire Hub
 
 ## Overview
 
-This guide will help you set up email functionality for InteliHire using Nodemailer with Gmail SMTP.
+This guide will help you set up email functionality for SmartHire Hub using Nodemailer with Gmail SMTP.
 
 ## Prerequisites
 
@@ -55,7 +55,7 @@ EMAIL_PASS=your-16-character-app-password
 
 - **Modern Design**: Matches your current UI with glassmorphism effects
 - **Responsive**: Works on desktop and mobile
-- **Branded**: InteliHire branding and colors
+- **Branded**: SmartHire Hub branding and colors
 - **Security**: Clear security notices and token expiration info
 
 ### Templates Available

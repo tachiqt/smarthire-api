@@ -1,0 +1,72 @@
+# SmartJob API — Render Blueprint (Docker)
+# Dashboard: New → Blueprint → connect this repo → apply
+#
+# Deploy the frontend (IntelliHire-Client) as a separate Web Service first or second;
+# see RENDER_SETUP.md for the full two-service flow.
+
+services:
+  - type: web
+    name: smarthire-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    region: singapore
+    healthCheckPath: /
+    autoDeployTrigger: commit
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: '5000'
+      - key: MONGODB_URI
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_MODEL
+        value: gpt-4o-mini
+      - key: CLIENT_URL
+        sync: false
+      - key: FRONTEND_URL
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: EMAIL_HOST
+        sync: false
+      - key: EMAIL_PORT
+        value: '587'
+      - key: EMAIL_USER
+        sync: false
+      - key: EMAIL_PASS
+        sync: false
+      - key: EMAIL_FROM
+        sync: false
+      - key: R2_ACCOUNT_ID
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_BUCKET
+        sync: false
+      - key: R2_PUBLIC_URL
+        sync: false
+      # Optional — banners fall back to local/R2 if unset
+      - key: CLOUDINARY_CLOUD_NAME
+        sync: false
+      - key: CLOUDINARY_API_KEY
+        sync: false
+      - key: CLOUDINARY_API_SECRET
+        sync: false
+      # Free Render Key Value (Dashboard → New → Key Value → Free → Internal URL)
+      - key: REDIS_URL
+        sync: false
+      - key: RATE_LIMIT_ENABLED
+        value: 'true'
+
+    # Optional local upload fallback (R2 is recommended; remove if fully on R2)
+    # disk:
+    #   name: smarthire-api-uploads
+    #   mountPath: /app/uploads
+    #   sizeGB: 1

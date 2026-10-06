@@ -1,0 +1,7 @@
+version: "3"
+
+tunnels:
+  smarthire:
+    proto: http
+    addr: 3000
+    domain: darn-rerun-scooter.ngrok-free.dev

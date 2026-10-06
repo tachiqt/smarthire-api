@@ -288,6 +288,7 @@ router.put(
 router.get('/stats', [auth, authorize('admin')], async (req, res) => {
   try {
     const { jobId, dateRange } = req.query;
+    const MET_THRESHOLD = 80;
 
     const query = {};
     if (jobId) query.jobId = jobId;
@@ -300,16 +301,21 @@ router.get('/stats', [auth, authorize('admin')], async (req, res) => {
 
     const [
       totalRankings,
-      averageScore,
+      metCount,
+      unmetCount,
       statusCounts,
       topPerformers,
       recentRankings
     ] = await Promise.all([
       ApplicantRanking.countDocuments(query),
-      ApplicantRanking.aggregate([
-        { $match: query },
-        { $group: { _id: null, avgScore: { $avg: '$overallScore' } } }
-      ]),
+      ApplicantRanking.countDocuments({
+        ...query,
+        overallScore: { $gte: MET_THRESHOLD }
+      }),
+      ApplicantRanking.countDocuments({
+        ...query,
+        overallScore: { $lt: MET_THRESHOLD }
+      }),
       ApplicantRanking.aggregate([
         { $match: query },
         { $group: { _id: '$status', count: { $sum: 1 } } }
@@ -330,7 +336,8 @@ router.get('/stats', [auth, authorize('admin')], async (req, res) => {
       success: true,
       stats: {
         totalRankings,
-        averageScore: averageScore[0]?.avgScore || 0,
+        metCount,
+        unmetCount,
         statusCounts: statusCounts.reduce((acc, item) => {
           acc[item._id] = item.count;
           return acc;
@@ -359,7 +366,11 @@ router.get(
 
       const query = {};
       if (jobId) query.jobId = jobId;
-      if (status) query.status = status;
+      if (status === 'pending') {
+        query.status = { $in: ['pending', 'shortlisted'] };
+      } else if (status) {
+        query.status = status;
+      }
       if (startDate || endDate) {
         query.rankedAt = {};
         if (startDate) query.rankedAt.$gte = new Date(startDate);
@@ -487,21 +498,25 @@ router.get(
   [auth, authorize('admin', 'employer')],
   async (req, res) => {
     try {
-      const query = { status: 'active' };
+      const query = {};
 
       // Filter by employer if not admin
       if (req.user.role === 'employer') {
         const Company = require('../models/company.model');
         const company = await Company.findOne({ adminId: req.user._id });
-        if (company) {
-          query.companyId = company._id;
+        if (!company) {
+          return res.json({ success: true, jobs: [] });
         }
+        query.companyId = company._id;
+      } else {
+        // Admins: prefer active/paused/closed jobs with applicants
+        query.status = { $in: ['active', 'paused', 'closed', 'draft'] };
       }
 
       const jobs = await Job.find(query)
         .populate('companyId', 'name')
         .populate('categoryId', 'name')
-        .select('title companyId categoryId postedDate expiryDate')
+        .select('title companyId categoryId postedDate expiryDate status')
         .sort({ postedDate: -1 });
 
       // Add application count for each job
@@ -517,9 +532,15 @@ router.get(
         })
       );
 
+      // Include all matching jobs (including 0 applicants) so admins can browse;
+      // jobs with applicants sort first.
+      const sorted = jobsWithCounts.sort(
+        (a, b) => (b.applicationCount || 0) - (a.applicationCount || 0)
+      );
+
       res.json({
         success: true,
-        jobs: jobsWithCounts.filter(job => job.applicationCount > 0)
+        jobs: sorted
       });
     } catch (error) {
       console.error('Error fetching available jobs:', error);

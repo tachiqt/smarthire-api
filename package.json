@@ -7,23 +7,35 @@
     "start": "node src/index.js",
     "dev": "nodemon src/index.js",
     "verify-db": "node src/scripts/verify-db.js",
-    "test": "jest"
+    "migrate:firestore": "node scripts/migrate-mongo-to-firestore.js",
+    "seed:firestore": "node scripts/bootstrap-firestore-admin.js",
+    "seed:e2e": "node scripts/seed-e2e-hiring-pipeline.js",
+    "verify:firestore": "node scripts/verify-firestore-odm.js",
+    "verify:api": "node scripts/verify-api-smoke.js",
+    "verify:e2e-seed": "node scripts/verify-e2e-seed.js",
+    "verify:e2e-api": "node scripts/verify-e2e-hiring-api.js",
+    "test": "jest --runInBand --forceExit"
   },
   "dependencies": {
-    "@google/genai": "^1.20.0",
-    "@google/generative-ai": "^0.24.1",
+    "@google-cloud/firestore": "^9.1.0",
+    "@google-cloud/storage": "^8.0.0",
     "bcryptjs": "^2.4.3",
     "cloudinary": "^2.8.0",
     "compression": "^1.8.0",
     "cors": "^2.8.5",
     "dotenv": "^16.3.1",
     "express": "^4.18.2",
+    "express-rate-limit": "^8.5.2",
     "express-validator": "^7.0.1",
+    "firebase-admin": "^14.4.0",
+    "google-auth-library": "^11.0.1",
     "handlebars": "^4.7.8",
+    "heic-convert": "^2.1.0",
     "helmet": "^8.1.0",
     "html-to-text": "^9.0.5",
     "jsonwebtoken": "^9.0.2",
     "jwt-decode": "^4.0.0",
+    "mammoth": "^1.12.0",
     "mongoose": "^7.5.0",
     "mongoose-paginate-v2": "^1.9.1",
     "morgan": "^1.10.0",
@@ -37,11 +49,15 @@
     "pdf2json": "^3.1.6",
     "pdf2pic": "^3.2.0",
     "pdfjs-dist": "^5.4.296",
+    "pdfkit": "^0.19.1",
+    "rate-limit-redis": "^5.0.0",
+    "redis": "^6.1.0",
     "tesseract.js": "^6.0.1"
   },
   "devDependencies": {
-    "jest": "^29.6.4",
+    "jest": "^30.4.2",
+    "mongodb-memory-server": "^11.2.0",
     "nodemon": "^3.0.1",
-    "supertest": "^6.3.3"
+    "supertest": "^7.2.2"
   }
 }

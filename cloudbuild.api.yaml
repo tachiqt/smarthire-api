@@ -1,0 +1,59 @@
+# Cloud Build — SmartHire API → Artifact Registry + Cloud Run
+# Usage:
+#   gcloud builds submit --config=cloudbuild.api.yaml \
+#     --substitutions=_REGION=asia-southeast1,_FRONTEND_URL=https://YOUR_WEB.run.app,_GOOGLE_CLIENT_ID=YOUR_CLIENT_ID
+#
+# Requires secrets already created in Secret Manager (see Document/GCP_DEPLOY.md).
+
+substitutions:
+  _REGION: asia-southeast1
+  _REPO: smarthire
+  _SERVICE: smarthire-api
+  _FRONTEND_URL: https://smarthire-web-i3gelz4h6a-as.a.run.app
+  _GOOGLE_CLIENT_ID: 943222168761-ustiblc82nlmrr05lib1esknjmnhsu6h.apps.googleusercontent.com
+  _GCS_BUCKET: smarthire-hub-media-0c52cd6b
+
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - -t
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:$BUILD_ID
+      - -t
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:latest
+      - .
+
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - push
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:$BUILD_ID
+
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - push
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:latest
+
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: gcloud
+    args:
+      - run
+      - deploy
+      - ${_SERVICE}
+      - --image=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:$BUILD_ID
+      - --region=${_REGION}
+      - --platform=managed
+      - --allow-unauthenticated
+      - --port=5000
+      - --memory=1Gi
+      - --cpu=1
+      - --timeout=300
+      - --cpu-boost
+      - --set-env-vars=NODE_ENV=production,EMAIL_HOST=smtp.gmail.com,EMAIL_PORT=587,OPENAI_MODEL=gpt-4o-mini,RATE_LIMIT_ENABLED=true,CLIENT_URL=${_FRONTEND_URL},FRONTEND_URL=${_FRONTEND_URL},CORS_ORIGINS=${_FRONTEND_URL},GOOGLE_CLIENT_ID=${_GOOGLE_CLIENT_ID},GCS_BUCKET=${_GCS_BUCKET},GCLOUD_PROJECT=$PROJECT_ID,GOOGLE_CLOUD_PROJECT=$PROJECT_ID,FIREBASE_PROJECT_ID=$PROJECT_ID,FIRESTORE_CONNECT_RETRIES=5
+      - --set-secrets=JWT_SECRET=JWT_SECRET:latest,OPENAI_API_KEY=OPENAI_API_KEY:latest,EMAIL_USER=EMAIL_USER:latest,EMAIL_PASS=EMAIL_PASS:latest,EMAIL_FROM=EMAIL_FROM:latest
+
+images:
+  - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:$BUILD_ID
+  - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:latest
+
+options:
+  logging: CLOUD_LOGGING_ONLY

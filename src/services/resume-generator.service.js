@@ -1,33 +1,8 @@
-const { GoogleGenerativeAI } = require('@google/generative-ai');
-
-// Initialize GoogleGenerativeAI
-console.log('🔑 GEMINI_API_KEY exists:', !!process.env.GEMINI_API_KEY);
-console.log(
-  '🔑 GEMINI_API_KEY length:',
-  process.env.GEMINI_API_KEY?.length || 0
-);
-
-if (!process.env.GEMINI_API_KEY) {
-  throw new Error('GEMINI_API_KEY environment variable is not set');
-}
-
-let genAI, model;
-try {
-  genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-  model = genAI.getGenerativeModel({ model: 'gemini-2.0-flash' });
-
-  console.log('🤖 GoogleGenerativeAI initialized:', !!genAI);
-  console.log('🤖 Model initialized:', !!model);
-} catch (error) {
-  console.error('❌ Error initializing GoogleGenerativeAI:', error);
-  throw error;
-}
+const { generateText, parseJsonFromModelText } = require('../utils/llmClient');
+const { normalizeResumeSkills } = require('../utils/resumeSkillsNormalizer');
 
 class ResumeGeneratorService {
-  constructor() {
-    this.genAI = genAI;
-    this.model = model;
-  }
+  constructor() {}
 
   async generateResumeFromPds(
     pdsData,
@@ -38,11 +13,6 @@ class ResumeGeneratorService {
       console.log('🎯 Starting resume generation from PDS data...');
       console.log('📊 Target industry:', targetIndustry);
       console.log('📊 Target role:', targetRole);
-
-      // Check if model is available
-      if (!this.model) {
-        throw new Error('GoogleGenerativeAI model is not initialized');
-      }
 
       const improvedResumePrompt = `You are an expert resume writer and ATS optimization specialist. Convert the following JSON data into a structured JSON resume format that can then be rendered into multiple formats (markdown, HTML, PDF, Word).
 
@@ -68,16 +38,17 @@ Return a structured JSON object with the following schema:
     "professionalTitle": "string"
   },
   "professionalSummary": "3-4 sentence summary highlighting key qualifications",
+  "professionalField": "string (e.g. Healthcare, Information Technology, Education, Finance, General)",
+  "skillsSectionTitle": "string (field-appropriate section title)",
   "coreCompetencies": [
     "skill 1", "skill 2", "skill 3"... (8-12 items)
   ],
-  "technicalSkills": {
-    "programmingLanguages": ["language1", "language2"],
-    "frameworks": ["framework1", "framework2"], 
-    "databases": ["db1", "db2"],
-    "tools": ["tool1", "tool2"],
-    "platforms": ["platform1", "platform2"]
-  },
+  "skillCategories": [
+    {
+      "name": "Field-appropriate category label",
+      "skills": ["skill1", "skill2"]
+    }
+  ],
   "workExperience": [
     {
       "position": "Job Title",
@@ -166,13 +137,17 @@ Return a structured JSON object with the following schema:
 - Ensure logical flow and professional language
 - Fill in reasonable assumptions for missing standard information
 - Make content keyword-rich for ATS scanning while maintaining readability
-- Include modern technologies and industry-standard tools
+- Include modern technologies and industry-standard tools when relevant to the target industry
+- Build skillCategories with 2-6 groups using labels appropriate for ${targetIndustry} / ${targetRole}
+- skillsSectionTitle must be "Technical Skills" only for software/IT roles; otherwise use "Skills"
+- Do NOT use programming/framework/database categories unless the candidate is clearly in software/IT
+- Only include skills supported by the input PDS data; do not invent credentials
 
 ### ATS Optimization:
 - Include industry-relevant keywords naturally throughout
 - Use standard job titles and skill names
 - Ensure consistent formatting and terminology
-- Add technical skills based on educational background and experience
+- Add technical skills based on educational background and experience when relevant to the field
 - Include certifications and continuous learning indicators
 
 ### Target Industry Context:
@@ -185,29 +160,18 @@ ${JSON.stringify(pdsData, null, 2)}
 
 Please convert this data into the structured JSON format above, following all enhancement guidelines. Return ONLY the JSON object as output.`;
 
-      console.log(
-        '🤖 Processing with GoogleGenerativeAI for resume generation...'
-      );
+      console.log('🤖 Processing resume generation with OpenAI...');
+      const { text: responseText } = await generateText(improvedResumePrompt, {
+        json: true
+      });
+      console.log('✅ Received response from OpenAI for resume generation');
 
-      // Generate content using Gemini
-      const result = await this.model.generateContent(improvedResumePrompt);
-      const responseText = result.response.text();
-
-      console.log('✅ Received response from Gemini for resume generation');
-
-      // Parse the JSON response
       let resumeData;
       try {
-        // Clean the response text to extract JSON
-        const jsonMatch = responseText.match(/\{[\s\S]*\}/);
-        if (jsonMatch) {
-          resumeData = JSON.parse(jsonMatch[0]);
-        } else {
-          resumeData = JSON.parse(responseText);
-        }
+        resumeData = parseJsonFromModelText(responseText);
       } catch (parseError) {
         console.error(
-          '⚠️ Failed to parse Gemini response as JSON:',
+          '⚠️ Failed to parse OpenAI response as JSON:',
           parseError
         );
         console.error('Raw response:', responseText);
@@ -217,7 +181,14 @@ Please convert this data into the structured JSON format above, following all en
       console.log('✅ Successfully generated resume data');
       console.log('📊 Resume sections:', Object.keys(resumeData));
 
-      return resumeData;
+      resumeData.professionalField =
+        resumeData.professionalField || targetIndustry;
+      if (resumeData.metadata) {
+        resumeData.metadata.targetIndustry = targetIndustry;
+        resumeData.metadata.targetRole = targetRole;
+      }
+
+      return normalizeResumeSkills(resumeData);
     } catch (error) {
       console.error('❌ Error generating resume from PDS:', error);
       throw error;
@@ -291,22 +262,15 @@ Return the optimized resume in the same JSON format, with enhanced content tailo
 
 Return ONLY the JSON object as output.`;
 
-      console.log('🤖 Processing optimization with GoogleGenerativeAI...');
+      console.log('🤖 Processing optimization with OpenAI...');
+      const { text: responseText } = await generateText(optimizationPrompt, {
+        json: true
+      });
+      console.log('✅ Received optimization response from OpenAI');
 
-      const result = await this.model.generateContent(optimizationPrompt);
-      const responseText = result.response.text();
-
-      console.log('✅ Received optimization response from Gemini');
-
-      // Parse the JSON response
       let optimizedResume;
       try {
-        const jsonMatch = responseText.match(/\{[\s\S]*\}/);
-        if (jsonMatch) {
-          optimizedResume = JSON.parse(jsonMatch[0]);
-        } else {
-          optimizedResume = JSON.parse(responseText);
-        }
+        optimizedResume = parseJsonFromModelText(responseText);
       } catch (parseError) {
         console.error(
           '⚠️ Failed to parse optimization response as JSON:',
@@ -319,7 +283,7 @@ Return ONLY the JSON object as output.`;
 
       console.log('✅ Successfully optimized resume for job application');
 
-      return optimizedResume;
+      return normalizeResumeSkills(optimizedResume);
     } catch (error) {
       console.error('❌ Error optimizing resume for job:', error);
       throw error;

@@ -1,0 +1,34 @@
+# Seed demo marketplace + E2E hiring pipeline against Firestore (project ADC).
+# Creates:
+#   - verified companies across industries
+#   - diverse active job postings
+#   - 50 applicants with applications/rankings through hiring stages
+#
+# Run:
+#   gcloud builds submit --config=cloudbuild.seed-e2e.yaml
+
+steps:
+  - name: node:20-bookworm
+    entrypoint: bash
+    env:
+      - USE_FIRESTORE=1
+      - E2E_SKIP_AI=1
+      - GCLOUD_PROJECT=$PROJECT_ID
+      - GOOGLE_CLOUD_PROJECT=$PROJECT_ID
+      - FIREBASE_PROJECT_ID=$PROJECT_ID
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        npm ci
+        echo "=== Seeding diverse jobs & companies ==="
+        node scripts/seed-diverse-jobs.js
+        echo "=== Seeding E2E hiring pipeline (applicants + applications) ==="
+        node scripts/seed-e2e-hiring-pipeline.js
+        echo "=== Verifying E2E seed ==="
+        node scripts/verify-e2e-seed.js
+
+timeout: 2400s
+options:
+  logging: CLOUD_LOGGING_ONLY
+  machineType: E2_HIGHCPU_8

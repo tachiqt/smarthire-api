@@ -1,0 +1,18 @@
+# Optional local Mongo for development only (not for production).
+# Usage: docker compose -f docker-compose.yml -f docker-compose.local-mongo.yml --profile local-db up
+#
+# Prefer Atlas Flex for real deployments.
+
+services:
+  mongo:
+    profiles: ['local-db']
+    image: mongo:7
+    container_name: smarthire-mongo-local
+    restart: unless-stopped
+    ports:
+      - '27017:27017'
+    volumes:
+      - smarthire_mongo_data:/data/db
+
+volumes:
+  smarthire_mongo_data:

@@ -3,7 +3,7 @@ const router = express.Router();
 const { auth, authorize } = require('../middleware/auth.middleware');
 const jobMatcher = require('../services/job-matcher.service');
 
-// Get matching jobs for the authenticated applicant
+// Get matching jobs for the authenticated applicant (success prediction)
 router.get('/jobs', auth, async (req, res) => {
   try {
     if (req.user.role !== 'applicant') {
@@ -12,13 +12,38 @@ router.get('/jobs', auth, async (req, res) => {
         .json({ message: 'Only applicants can access job matches' });
     }
 
-    const limit = parseInt(req.query.limit) || 10;
-    const matches = await jobMatcher.findMatchingJobs(req.user._id, limit);
-    res.json(matches);
+    const limit = parseInt(req.query.limit, 10) || 6;
+    const page = parseInt(req.query.page, 10) || 1;
+    const forceRefresh =
+      req.query.refresh === 'true' ||
+      req.query.refresh === '1' ||
+      req.query.refresh === true;
+
+    const result = await jobMatcher.findMatchingJobs(req.user._id, limit, {
+      forceRefresh,
+      page,
+      limit
+    });
+
+    // Keep array response for older clients; also expose cache meta
+    const matches = Array.isArray(result) ? result : result.matches || [];
+    res.json({
+      matches,
+      fromCache: !Array.isArray(result) && !!result.fromCache,
+      cacheTtlHours: Array.isArray(result) ? null : result.cacheTtlHours,
+      total: Array.isArray(result) ? matches.length : result.total ?? matches.length,
+      page: Array.isArray(result) ? 1 : result.page ?? 1,
+      pageSize: Array.isArray(result) ? limit : result.pageSize ?? limit,
+      totalPages: Array.isArray(result)
+        ? 1
+        : result.totalPages ?? 1
+    });
   } catch (error) {
-    res
-      .status(500)
-      .json({ message: 'Error finding matching jobs', error: error.message });
+    const message =
+      error.message?.includes('No PDS or resume')
+        ? error.message
+        : 'Error finding matching jobs';
+    res.status(500).json({ message, error: error.message });
   }
 });
 
@@ -59,12 +84,12 @@ router.get('/score/:jobId/:applicantId', auth, async (req, res) => {
         .json({ message: 'Not authorized to view this match score' });
     }
 
-    const { matchScore, matchDetails } = await jobMatcher.calculateMatchScore(
+    const { matchScore, matchDetails, analysis } = await jobMatcher.calculateMatchScore(
       req.params.applicantId,
       req.params.jobId
     );
 
-    res.json({ matchScore, matchDetails });
+    res.json({ matchScore, matchDetails, analysis });
   } catch (error) {
     res
       .status(500)

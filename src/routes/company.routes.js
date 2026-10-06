@@ -1,15 +1,54 @@
 const express = require('express');
 const router = express.Router();
+const crypto = require('crypto');
 const { body, validationResult } = require('express-validator');
 const { auth, authorize } = require('../middleware/auth.middleware');
 const Company = require('../models/company.model');
+const Job = require('../models/job.model');
+const User = require('../models/user.model');
+const {
+  normalizeEmailAddress,
+  gmailCanonical,
+  findUserByEmail
+} = require('../utils/emailAddress');
 const multer = require('multer');
 const path = require('path');
+const fs = require('fs');
+
+const hashToken = token =>
+  crypto.createHash('sha256').update(token).digest('hex');
+const {
+  persistMulterFileToR2,
+  resolveStoredUrl,
+  deleteStoredFile,
+  isR2Key
+} = require('../utils/r2Storage');
+const {
+  createImageFileFilter,
+  isAllowedImageFile,
+  normalizeImageUpload
+} = require('../utils/imageUpload');
+
+const DEFAULT_EMPLOYER_PASSWORD =
+  process.env.DEFAULT_EMPLOYER_PASSWORD || 'Employer@123';
+
+function splitContactName(companyName = '') {
+  const cleaned = String(companyName).trim() || 'Employer';
+  const parts = cleaned.split(/\s+/).filter(Boolean);
+  return {
+    firstName: parts[0] || 'Employer',
+    lastName: parts.slice(1).join(' ') || 'Account'
+  };
+}
 
 // Configure multer for company logo upload
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
-    cb(null, 'uploads/company-logos/');
+    const uploadDir = 'uploads/company-logos/';
+    if (!fs.existsSync(uploadDir)) {
+      fs.mkdirSync(uploadDir, { recursive: true });
+    }
+    cb(null, uploadDir);
   },
   filename: (req, file, cb) => {
     const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1e9);
@@ -20,26 +59,19 @@ const storage = multer.diskStorage({
 const upload = multer({
   storage,
   limits: {
-    fileSize: 2 * 1024 * 1024 // 2MB limit
+    fileSize: 5 * 1024 * 1024
   },
-  fileFilter: (req, file, cb) => {
-    const allowedTypes = ['image/jpeg', 'image/png', 'image/gif'];
-    if (allowedTypes.includes(file.mimetype)) {
-      cb(null, true);
-    } else {
-      cb(
-        new Error(
-          'Invalid file type. Only JPEG, PNG and GIF images are allowed.'
-        )
-      );
-    }
-  }
+  fileFilter: createImageFileFilter()
 });
 
 // Configure multer for verification documents
 const documentStorage = multer.diskStorage({
   destination: (req, file, cb) => {
-    cb(null, 'uploads/verification-documents/');
+    const uploadDir = 'uploads/verification-documents/';
+    if (!fs.existsSync(uploadDir)) {
+      fs.mkdirSync(uploadDir, { recursive: true });
+    }
+    cb(null, uploadDir);
   },
   filename: (req, file, cb) => {
     const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1e9);
@@ -53,19 +85,17 @@ const uploadDocument = multer({
     fileSize: 5 * 1024 * 1024 // 5MB limit
   },
   fileFilter: (req, file, cb) => {
-    const allowedTypes = [
+    const allowedDocTypes = [
       'application/pdf',
-      'image/jpeg',
-      'image/png',
       'application/msword',
       'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
     ];
-    if (allowedTypes.includes(file.mimetype)) {
+    if (allowedDocTypes.includes(file.mimetype) || isAllowedImageFile(file)) {
       cb(null, true);
     } else {
       cb(
         new Error(
-          'Invalid file type. Only PDF, JPG, PNG, DOC, and DOCX files are allowed.'
+          'Invalid file type. Allowed: PDF, DOC, DOCX, JPEG, PNG, GIF, WebP, BMP, TIFF, HEIC, HEIF, AVIF.'
         )
       );
     }
@@ -84,31 +114,159 @@ const validate = (req, res, next) => {
 // Get all companies (public)
 router.get('/', async (req, res) => {
   try {
-    const { industry, isGovernment, search, page = 1, limit = 10 } = req.query;
+    const {
+      search,
+      industry,
+      isGovernment,
+      isVerified,
+      location,
+      hiring,
+      allowsRemote,
+      page = 1,
+      limit = 10,
+      sort = '-createdAt'
+    } = req.query;
 
-    const query = {};
+    const pageNum = Math.max(1, parseInt(page, 10) || 1);
+    const limitNum = Math.min(100, Math.max(1, parseInt(limit, 10) || 10));
 
-    if (industry) query.industry = new RegExp(industry, 'i');
-    if (isGovernment) query.isGovernment = isGovernment === 'true';
-    if (search) {
-      query.$or = [
-        { name: new RegExp(search, 'i') },
-        { description: new RegExp(search, 'i') }
-      ];
+    // Aggregate active jobs once, then map onto companies (avoid N+1)
+    const jobStats = await Job.aggregate([
+      { $match: { status: 'active' } },
+      {
+        $group: {
+          _id: '$companyId',
+          jobCount: { $sum: 1 },
+          remoteCount: {
+            $sum: { $cond: [{ $eq: ['$allowsRemote', true] }, 1, 0] }
+          }
+        }
+      }
+    ]);
+
+    const statsMap = new Map();
+    for (const row of jobStats) {
+      if (!row._id) continue;
+      statsMap.set(row._id.toString(), {
+        jobCount: row.jobCount,
+        allowsRemote: row.remoteCount > 0,
+        isHiring: row.jobCount > 0
+      });
     }
 
-    const companies = await Company.find(query)
-      .sort('-createdAt')
-      .skip((page - 1) * limit)
-      .limit(parseInt(limit));
+    const query = {};
+    const andClauses = [];
 
-    const total = await Company.countDocuments(query);
+    if (industry) {
+      query.industry = new RegExp(String(industry), 'i');
+    }
+
+    if (isGovernment === 'true' || isGovernment === '1') {
+      query.isGovernment = true;
+    } else if (isGovernment === 'false' || isGovernment === '0') {
+      query.isGovernment = false;
+    }
+
+    if (isVerified === 'true' || isVerified === '1') {
+      query.isVerified = true;
+    } else if (isVerified === 'false' || isVerified === '0') {
+      query.isVerified = false;
+    }
+
+    if (location) {
+      const locRegex = new RegExp(String(location), 'i');
+      andClauses.push({
+        $or: [
+          { 'address.city': locRegex },
+          { 'address.province': locRegex }
+        ]
+      });
+    }
+
+    if (search) {
+      const searchRegex = new RegExp(String(search), 'i');
+      andClauses.push({
+        $or: [
+          { name: searchRegex },
+          { description: searchRegex },
+          { industry: searchRegex }
+        ]
+      });
+    }
+
+    const needsHiring =
+      hiring === 'true' || hiring === '1';
+    const needsRemote =
+      allowsRemote === 'true' || allowsRemote === '1';
+
+    if (needsHiring || needsRemote) {
+      let eligibleIds = [...statsMap.entries()];
+      if (needsHiring) {
+        eligibleIds = eligibleIds.filter(([, s]) => s.isHiring);
+      }
+      if (needsRemote) {
+        eligibleIds = eligibleIds.filter(([, s]) => s.allowsRemote);
+      }
+      const companyIds = eligibleIds.map(([id]) => id);
+      if (companyIds.length === 0) {
+        const industries = await Company.distinct('industry', {
+          industry: { $nin: [null, ''] }
+        });
+        return res.json({
+          companies: [],
+          total: 0,
+          totalPages: 0,
+          currentPage: pageNum,
+          industries: industries.filter(Boolean).sort((a, b) => a.localeCompare(b))
+        });
+      }
+      query._id = { $in: companyIds };
+    }
+
+    if (andClauses.length) {
+      query.$and = andClauses;
+    }
+
+    let sortObj = { createdAt: -1 };
+    if (sort) {
+      const sortStr = String(sort);
+      if (sortStr.startsWith('-')) {
+        sortObj = { [sortStr.slice(1)]: -1 };
+      } else {
+        sortObj = { [sortStr]: 1 };
+      }
+    }
+
+    const [companies, total, industries] = await Promise.all([
+      Company.find(query)
+        .sort(sortObj)
+        .skip((pageNum - 1) * limitNum)
+        .limit(limitNum)
+        .lean(),
+      Company.countDocuments(query),
+      Company.distinct('industry', { industry: { $nin: [null, ''] } })
+    ]);
+
+    const enriched = companies.map(company => {
+      const stats = statsMap.get(company._id.toString()) || {
+        jobCount: 0,
+        allowsRemote: false,
+        isHiring: false
+      };
+      return {
+        ...company,
+        jobCount: stats.jobCount,
+        allowsRemote: stats.allowsRemote,
+        isHiring: stats.isHiring
+      };
+    });
 
     res.json({
-      companies,
-      totalPages: Math.ceil(total / limit),
-      currentPage: page,
-      total
+      companies: enriched,
+      total,
+      totalPages: Math.ceil(total / limitNum) || 0,
+      currentPage: pageNum,
+      industries: industries.filter(Boolean).sort((a, b) => a.localeCompare(b))
     });
   } catch (error) {
     res
@@ -116,6 +274,28 @@ router.get('/', async (req, res) => {
       .json({ message: 'Error fetching companies', error: error.message });
   }
 });
+
+// Get company managed by current employer (auth)
+// MUST be before /:id
+router.get(
+  '/mine',
+  [auth, authorize('employer', 'admin')],
+  async (req, res) => {
+    try {
+      const company = await Company.findOne({ adminId: req.user._id });
+
+      if (!company) {
+        return res.status(404).json({ message: 'No company found for this user' });
+      }
+
+      res.json(company);
+    } catch (error) {
+      res
+        .status(500)
+        .json({ message: 'Error fetching company', error: error.message });
+    }
+  }
+);
 
 // Get company by ID (public)
 router.get('/:id', async (req, res) => {
@@ -135,6 +315,8 @@ router.get('/:id', async (req, res) => {
 });
 
 // Create new company (admin only)
+// When contactEmail is provided, also create/link an employer login with a default password.
+// New employers start unverified: we email a verification link so they can login / link Google.
 router.post(
   '/',
   [
@@ -146,13 +328,130 @@ router.post(
   ],
   async (req, res) => {
     try {
+      const contactEmail = normalizeEmailAddress(req.body.contactEmail);
+
+      let employerUser = null;
+      let createdEmployer = false;
+      let defaultPassword = null;
+
+      if (contactEmail) {
+        employerUser = await findUserByEmail(User, contactEmail);
+        if (employerUser && employerUser.role !== 'employer') {
+          return res.status(400).json({
+            message: `Email ${contactEmail} is already registered as ${employerUser.role}. Use a different contact email for the employer account.`
+          });
+        }
+
+        if (!employerUser) {
+          const { firstName, lastName } = splitContactName(req.body.name);
+          defaultPassword = DEFAULT_EMPLOYER_PASSWORD;
+          employerUser = new User({
+            email: contactEmail,
+            emailCanonical: gmailCanonical(contactEmail),
+            password: defaultPassword,
+            role: 'employer',
+            firstName,
+            lastName,
+            phoneNumber: req.body.contactPhone || undefined,
+            isVerified: false,
+            isActive: true,
+            authProvider: 'local'
+          });
+          await employerUser.save();
+          createdEmployer = true;
+        }
+      }
+
       const company = new Company({
         ...req.body,
-        adminId: req.user._id
+        contactEmail: contactEmail || req.body.contactEmail,
+        adminId: employerUser ? employerUser._id : req.user._id
       });
 
       await company.save();
-      res.status(201).json(company);
+
+      const payload =
+        typeof company.toObject === 'function' ? company.toObject() : { ...company };
+      if (createdEmployer) {
+        payload.employerAccount = {
+          email: contactEmail,
+          defaultPassword,
+          created: true,
+          requiresVerification: true
+        };
+
+        const emailService = require('../services/email.service');
+        const { getClientUrl } = require('../utils/getClientUrl');
+
+        // 1) Email verification — required before password login
+        try {
+          const verificationToken = crypto.randomBytes(32).toString('hex');
+          employerUser.emailVerificationToken = hashToken(verificationToken);
+          employerUser.emailVerificationExpires = new Date(
+            Date.now() + 24 * 60 * 60 * 1000
+          );
+          await employerUser.save();
+
+          const verifyResult = await emailService.sendEmailVerification(
+            contactEmail,
+            employerUser.firstName,
+            verificationToken,
+            getClientUrl()
+          );
+          payload.employerAccount.verificationEmailSent = Boolean(
+            verifyResult?.success
+          );
+          if (!verifyResult?.success) {
+            payload.employerAccount.verificationEmailError =
+              verifyResult?.error || 'send failed';
+            console.error(
+              'Employer verification email failed:',
+              verifyResult?.error
+            );
+          }
+        } catch (verifyErr) {
+          payload.employerAccount.verificationEmailSent = false;
+          payload.employerAccount.verificationEmailError = verifyErr.message;
+          console.error(
+            'Employer verification email error:',
+            verifyErr.message
+          );
+        }
+
+        // 2) Credentials email with default password (login after verify; can also link Google)
+        try {
+          const emailResult = await emailService.sendEmployerCredentials(
+            contactEmail,
+            {
+              firstName: employerUser.firstName,
+              companyName: company.name,
+              temporaryPassword: defaultPassword,
+              loginUrl: `${getClientUrl()}/login`
+            }
+          );
+          payload.employerAccount.emailSent = Boolean(emailResult?.success);
+          if (!emailResult?.success) {
+            payload.employerAccount.emailError = emailResult?.error || 'send failed';
+            console.error(
+              'Employer credentials email failed:',
+              emailResult?.error
+            );
+          }
+        } catch (emailErr) {
+          payload.employerAccount.emailSent = false;
+          payload.employerAccount.emailError = emailErr.message;
+          console.error('Employer credentials email error:', emailErr.message);
+        }
+      } else if (employerUser) {
+        payload.employerAccount = {
+          email: contactEmail,
+          created: false,
+          message:
+            'Existing employer account linked. Password was not changed.'
+        };
+      }
+
+      res.status(201).json(payload);
     } catch (error) {
       console.log({ error });
       res
@@ -199,7 +498,13 @@ router.put(
 // Upload company logo (admin/company admin only)
 router.post(
   '/:id/logo',
-  [auth, authorize('admin', 'employer'), upload.single('logo')],
+  [
+    auth,
+    authorize('admin', 'employer'),
+    upload.single('logo'),
+    normalizeImageUpload(),
+    persistMulterFileToR2('company-logos')
+  ],
   async (req, res) => {
     try {
       if (!req.file) {
@@ -224,14 +529,10 @@ router.post(
 
       // Delete old logo if exists
       if (company.logo) {
-        const fs = require('fs');
-        const oldLogoPath = path.join(__dirname, '../../', company.logo);
-        if (fs.existsSync(oldLogoPath)) {
-          fs.unlinkSync(oldLogoPath);
-        }
+        await deleteStoredFile(company.logo);
       }
 
-      company.logo = req.file.path;
+      company.logo = resolveStoredUrl(req.file);
       await company.save();
 
       res.json(company);
@@ -373,15 +674,23 @@ router.delete(
 // Upload verification document
 router.post(
   '/upload-verification-document',
-  [auth, authorize('admin'), uploadDocument.single('document')],
+  [
+    auth,
+    authorize('admin'),
+    uploadDocument.single('document'),
+    persistMulterFileToR2('verification-documents')
+  ],
   async (req, res) => {
     try {
       if (!req.file) {
         return res.status(400).json({ message: 'No file uploaded' });
       }
 
-      // Construct the file URL
-      const fileUrl = `/uploads/verification-documents/${req.file.filename}`;
+      const stored = resolveStoredUrl(req.file);
+      const fileUrl =
+        stored && (isR2Key(stored) || /^https?:\/\//i.test(stored))
+          ? stored
+          : `/uploads/verification-documents/${req.file.filename}`;
 
       res.json({
         success: true,
@@ -400,17 +709,29 @@ router.post(
   }
 );
 
-// Get company scoring configuration
-router.get('/:id/scoring-config', async (req, res) => {
+// Get company scoring configuration (authenticated company owner or admin)
+router.get('/:id/scoring-config', auth, async (req, res) => {
   try {
-    const {
-      DEFAULT_SCORING_CONFIG
-    } = require('../config/defaultScoring.config');
     const company = await Company.findById(req.params.id);
 
     if (!company) {
       return res.status(404).json({ message: 'Company not found' });
     }
+
+    if (req.user.role !== 'admin') {
+      const ownsCompany =
+        company.adminId &&
+        company.adminId.toString() === req.user._id.toString();
+      if (!ownsCompany) {
+        return res.status(403).json({
+          message: 'Not authorized to view this scoring configuration'
+        });
+      }
+    }
+
+    const {
+      DEFAULT_SCORING_CONFIG
+    } = require('../config/defaultScoring.config');
 
     console.log('📊 Company has scoringConfig:', !!company.scoringConfig);
     console.log('📋 DEFAULT_SCORING_CONFIG keys:', Object.keys(DEFAULT_SCORING_CONFIG));
@@ -583,5 +904,163 @@ router.put('/:id/verify', [auth, authorize('admin')], async (req, res) => {
     });
   }
 });
+
+// Admin: reset employer password for a company.
+// - Google-linked + verified + has email → send password-reset link
+// - No associated email OR unverified account → restore default password
+// - Local verified account → admin-provided password (emailed when possible)
+router.post(
+  '/:id/reset-password',
+  [
+    auth,
+    authorize('admin'),
+    body('password')
+      .optional({ values: 'falsy' })
+      .isString()
+      .isLength({ min: 8 })
+      .withMessage('Password must be at least 8 characters'),
+    validate
+  ],
+  async (req, res) => {
+    try {
+      const company = await Company.findById(req.params.id);
+      if (!company) {
+        return res.status(404).json({ message: 'Company not found' });
+      }
+
+      let employer = null;
+      if (company.adminId) {
+        employer = await User.findById(company.adminId);
+      }
+      if (!employer && company.contactEmail) {
+        employer = await findUserByEmail(
+          User,
+          normalizeEmailAddress(company.contactEmail)
+        );
+      }
+
+      if (!employer || employer.role !== 'employer') {
+        return res.status(404).json({
+          message:
+            'No employer account is linked to this company. Add a contact email or link an employer first.'
+        });
+      }
+
+      const emailService = require('../services/email.service');
+      const { getClientUrl } = require('../utils/getClientUrl');
+      const hasEmail = Boolean(employer.email);
+      const isGoogleLinked = Boolean(employer.googleId);
+      const isAccountVerified = Boolean(employer.isVerified);
+
+      // Verified Google-linked account with email → send reset link (do not change password here)
+      if (isGoogleLinked && isAccountVerified && hasEmail) {
+        const resetToken = crypto.randomBytes(32).toString('hex');
+        employer.passwordResetToken = hashToken(resetToken);
+        employer.passwordResetExpires = new Date(Date.now() + 60 * 60 * 1000);
+        await employer.save();
+
+        const emailResult = await emailService.sendPasswordReset(
+          employer.email,
+          resetToken,
+          getClientUrl()
+        );
+
+        return res.json({
+          success: true,
+          method: 'email_reset',
+          email: employer.email,
+          googleLinked: true,
+          emailSent: Boolean(emailResult?.success),
+          emailError: emailResult?.success
+            ? undefined
+            : emailResult?.error || 'send failed',
+          message: emailResult?.success
+            ? `Password reset link sent to ${employer.email} (Google-linked account).`
+            : `Reset token created but email failed to send to ${employer.email}.`
+        });
+      }
+
+      // No email, or unverified (including Google not fully usable yet) → keep default password
+      const useDefaultPassword = !hasEmail || !isAccountVerified;
+      const password = useDefaultPassword
+        ? DEFAULT_EMPLOYER_PASSWORD
+        : typeof req.body.password === 'string'
+          ? req.body.password.trim()
+          : '';
+
+      if (!useDefaultPassword && (!password || password.length < 8)) {
+        return res.status(400).json({
+          message:
+            'Password is required and must be at least 8 characters for verified local accounts.'
+        });
+      }
+
+      employer.password = password;
+      employer.passwordResetToken = undefined;
+      employer.passwordResetExpires = undefined;
+      if (!employer.authProvider && !isGoogleLinked) {
+        employer.authProvider = 'local';
+      }
+      await employer.save();
+
+      let emailSent = false;
+      let emailError;
+      if (hasEmail) {
+        try {
+          const emailResult = await emailService.sendEmployerCredentials(
+            employer.email,
+            {
+              firstName: employer.firstName,
+              companyName: company.name,
+              temporaryPassword: password,
+              loginUrl: `${getClientUrl()}/login`
+            }
+          );
+          emailSent = Boolean(emailResult?.success);
+          if (!emailResult?.success) {
+            emailError = emailResult?.error || 'send failed';
+          }
+        } catch (emailErr) {
+          emailError = emailErr.message;
+        }
+      }
+
+      const method = useDefaultPassword ? 'default_password' : 'admin_set';
+      const reason = !hasEmail
+        ? 'no_email'
+        : !isAccountVerified
+          ? 'unverified'
+          : undefined;
+
+      return res.json({
+        success: true,
+        method,
+        reason,
+        email: employer.email || null,
+        googleLinked: isGoogleLinked,
+        defaultPassword: useDefaultPassword ? password : undefined,
+        emailSent,
+        emailError,
+        message: useDefaultPassword
+          ? !hasEmail
+            ? `No associated email — password restored to default (${DEFAULT_EMPLOYER_PASSWORD}).`
+            : `Unverified account — password restored to default (${DEFAULT_EMPLOYER_PASSWORD}).${
+                emailSent ? ' Credentials emailed.' : ''
+              }`
+          : emailSent
+            ? `Password updated and credentials emailed to ${employer.email}.`
+            : `Password updated for ${employer.email}.${
+                emailError ? ` Credentials email failed (${emailError}).` : ''
+              }`
+      });
+    } catch (error) {
+      console.error('Error resetting employer password:', error);
+      res.status(500).json({
+        message: 'Error resetting employer password',
+        error: error.message
+      });
+    }
+  }
+);
 
 module.exports = router;

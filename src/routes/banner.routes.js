@@ -3,10 +3,23 @@ const router = express.Router();
 const { body, validationResult } = require('express-validator');
 const { auth, authorize } = require('../middleware/auth.middleware');
 const Banner = require('../models/banner.model');
+const BannerTemplate = require('../models/bannerTemplate.model');
+const BannerCategory = require('../models/bannerCategory.model');
+const BannerTag = require('../models/bannerTag.model');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const cloudinary = require('cloudinary').v2;
+const {
+  isR2Enabled,
+  persistMulterFileToR2,
+  resolveStoredUrl,
+  isR2Key
+} = require('../utils/r2Storage');
+const {
+  createImageFileFilter,
+  normalizeImageUpload
+} = require('../utils/imageUpload');
 
 // Configure Cloudinary
 cloudinary.config({
@@ -23,6 +36,55 @@ const isCloudinaryConfigured = () => {
     process.env.CLOUDINARY_API_SECRET
   );
 };
+
+/** Prefer GCS, then Cloudinary, then local /uploads path. */
+async function resolveBannerImageUpload(file) {
+  const stored = resolveStoredUrl(file);
+  if (isR2Enabled() && stored && (isR2Key(stored) || /^https?:\/\//i.test(stored))) {
+    return { imageUrl: stored, cloudinaryData: null, provider: 'gcs' };
+  }
+
+  if (isCloudinaryConfigured()) {
+    try {
+      const result = await cloudinary.uploader.upload(file.path, {
+        folder: 'intellihire/banners',
+        resource_type: 'image',
+        allowed_formats: ['jpg', 'jpeg', 'png', 'gif', 'webp', 'heic', 'heif', 'bmp', 'tiff', 'avif'],
+        transformation: [
+          { width: 1920, height: 600, crop: 'limit' },
+          { quality: 'auto' },
+          { fetch_format: 'auto' }
+        ]
+      });
+
+      if (fs.existsSync(file.path)) {
+        fs.unlinkSync(file.path);
+      }
+
+      return {
+        imageUrl: result.secure_url,
+        cloudinaryData: {
+          publicId: result.public_id,
+          width: result.width,
+          height: result.height,
+          format: result.format
+        },
+        provider: 'cloudinary'
+      };
+    } catch (cloudinaryError) {
+      console.error(
+        'Cloudinary upload failed, using local storage:',
+        cloudinaryError
+      );
+    }
+  }
+
+  return {
+    imageUrl: `/uploads/banners/${file.filename}`,
+    cloudinaryData: null,
+    provider: 'local'
+  };
+}
 
 // Configure multer for banner image uploads
 const storage = multer.diskStorage({
@@ -42,20 +104,9 @@ const storage = multer.diskStorage({
 const upload = multer({
   storage,
   limits: {
-    fileSize: 5 * 1024 * 1024 // 5MB limit for banner images
+    fileSize: 5 * 1024 * 1024
   },
-  fileFilter: (req, file, cb) => {
-    const allowedTypes = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
-    if (allowedTypes.includes(file.mimetype)) {
-      cb(null, true);
-    } else {
-      cb(
-        new Error(
-          'Invalid file type. Only JPEG, PNG, GIF and WebP images are allowed.'
-        )
-      );
-    }
-  }
+  fileFilter: createImageFileFilter()
 });
 
 // Middleware for validation
@@ -87,8 +138,13 @@ const bannerValidation = [
     .withMessage('Description cannot exceed 500 characters'),
   body('imageUrl')
     .optional()
-    .isURL()
-    .withMessage('Image URL must be a valid URL'),
+    .custom(value => {
+      if (!value) return true;
+      if (/^https?:\/\//i.test(value)) return true;
+      if (String(value).startsWith('r2:')) return true;
+      if (String(value).startsWith('/uploads/')) return true;
+      throw new Error('Image URL must be a valid URL or storage path');
+    }),
   body('linkUrl')
     .optional()
     .isURL()
@@ -194,6 +250,55 @@ router.get('/', auth, authorize(['admin']), async (req, res) => {
     res.status(500).json({
       success: false,
       message: 'Server error while fetching banners',
+      error: error.message
+    });
+  }
+});
+
+// @route   GET /api/banners/bootstrap
+// @desc    Combined banner admin data in one round trip
+// @access  Private/Admin
+router.get('/bootstrap', auth, authorize(['admin']), async (req, res) => {
+  try {
+    const [bannerDocs, templateDocs, categories, tags] = await Promise.all([
+      Banner.find()
+        .sort({ createdAt: -1 })
+        .populate('createdBy', 'name email')
+        .populate('lastModifiedBy', 'name email')
+        .lean(),
+      BannerTemplate.find().sort({ createdAt: -1 }).limit(100).lean(),
+      BannerCategory.find({ isActive: true }).sort({ name: 1 }).lean(),
+      BannerTag.find({ isActive: true }).sort({ name: 1 }).lean()
+    ]);
+
+    const totalDocs = bannerDocs.length;
+
+    res.json({
+      success: true,
+      data: {
+        banners: {
+          docs: bannerDocs,
+          totalDocs,
+          limit: totalDocs,
+          page: 1,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPrevPage: false
+        },
+        templates: {
+          docs: templateDocs,
+          totalDocs: templateDocs.length
+        },
+        categories,
+        tags
+      },
+      message: 'Banner bootstrap data retrieved successfully'
+    });
+  } catch (error) {
+    console.error('Error fetching banner bootstrap data:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Server error while fetching banner bootstrap data',
       error: error.message
     });
   }
@@ -310,6 +415,8 @@ router.post(
   auth,
   authorize(['admin']),
   upload.single('image'),
+  normalizeImageUpload(),
+  persistMulterFileToR2('banners'),
   async (req, res) => {
     try {
       if (!req.file) {
@@ -319,45 +426,9 @@ router.post(
         });
       }
 
-      let imageUrl;
-      let cloudinaryData = null;
-
-      // Try to upload to Cloudinary if configured
-      if (isCloudinaryConfigured()) {
-        try {
-          const result = await cloudinary.uploader.upload(req.file.path, {
-            folder: 'intellihire/banners',
-            resource_type: 'image',
-            allowed_formats: ['jpg', 'jpeg', 'png', 'gif', 'webp'],
-            transformation: [
-              { width: 1920, height: 600, crop: 'limit' },
-              { quality: 'auto' },
-              { fetch_format: 'auto' }
-            ]
-          });
-
-          imageUrl = result.secure_url;
-          cloudinaryData = {
-            publicId: result.public_id,
-            width: result.width,
-            height: result.height,
-            format: result.format
-          };
-
-          // Delete local file after successful Cloudinary upload
-          fs.unlinkSync(req.file.path);
-
-          console.log('Image uploaded to Cloudinary:', imageUrl);
-        } catch (cloudinaryError) {
-          console.error('Cloudinary upload failed, using local storage:', cloudinaryError);
-          // Fall back to local storage
-          imageUrl = `/uploads/banners/${req.file.filename}`;
-        }
-      } else {
-        // Use local storage if Cloudinary is not configured
-        imageUrl = `/uploads/banners/${req.file.filename}`;
-        console.log('Cloudinary not configured, using local storage');
-      }
+      const { imageUrl, cloudinaryData, provider } =
+        await resolveBannerImageUpload(req.file);
+      console.log(`Banner image stored via ${provider}:`, imageUrl);
 
       res.json({
         success: true,
@@ -366,7 +437,8 @@ router.post(
           filename: req.file.filename,
           originalName: req.file.originalname,
           size: req.file.size,
-          cloudinary: cloudinaryData
+          cloudinary: cloudinaryData,
+          storage: provider
         },
         message: 'Image uploaded successfully'
       });
@@ -393,6 +465,8 @@ router.post(
   auth,
   authorize(['admin']),
   upload.single('image'),
+  normalizeImageUpload(),
+  persistMulterFileToR2('banners'),
   async (req, res) => {
     try {
       if (!req.file) {
@@ -402,45 +476,9 @@ router.post(
         });
       }
 
-      let imageUrl;
-      let cloudinaryData = null;
-
-      // Try to upload to Cloudinary if configured
-      if (isCloudinaryConfigured()) {
-        try {
-          const result = await cloudinary.uploader.upload(req.file.path, {
-            folder: 'intellihire/banners',
-            resource_type: 'image',
-            allowed_formats: ['jpg', 'jpeg', 'png', 'gif', 'webp'],
-            transformation: [
-              { width: 1920, height: 600, crop: 'limit' },
-              { quality: 'auto' },
-              { fetch_format: 'auto' }
-            ]
-          });
-
-          imageUrl = result.secure_url;
-          cloudinaryData = {
-            publicId: result.public_id,
-            width: result.width,
-            height: result.height,
-            format: result.format
-          };
-
-          // Delete local file after successful Cloudinary upload
-          fs.unlinkSync(req.file.path);
-
-          console.log('Image uploaded to Cloudinary:', imageUrl);
-        } catch (cloudinaryError) {
-          console.error('Cloudinary upload failed, using local storage:', cloudinaryError);
-          // Fall back to local storage
-          imageUrl = `/uploads/banners/${req.file.filename}`;
-        }
-      } else {
-        // Use local storage if Cloudinary is not configured
-        imageUrl = `/uploads/banners/${req.file.filename}`;
-        console.log('Cloudinary not configured, using local storage');
-      }
+      const { imageUrl, cloudinaryData, provider } =
+        await resolveBannerImageUpload(req.file);
+      console.log(`Banner image stored via ${provider}:`, imageUrl);
 
       res.json({
         success: true,
@@ -449,7 +487,8 @@ router.post(
           filename: req.file.filename,
           originalName: req.file.originalname,
           size: req.file.size,
-          cloudinary: cloudinaryData
+          cloudinary: cloudinaryData,
+          storage: provider
         },
         message: 'Image uploaded successfully'
       });

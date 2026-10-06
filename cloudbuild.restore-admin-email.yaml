@@ -1,0 +1,49 @@
+# Restore admin login email if a prior sync renamed it.
+# Does not change auth routes. Uses ADMIN_EMAIL secret only as the restore target
+# when it is the historical smarthub_peso account — otherwise no-op rename.
+#
+#   gcloud builds submit --config=cloudbuild.restore-admin-email.yaml
+
+steps:
+  - name: node:20-bookworm
+    entrypoint: bash
+    env:
+      - USE_FIRESTORE=1
+      - GCLOUD_PROJECT=$PROJECT_ID
+      - GOOGLE_CLOUD_PROJECT=$PROJECT_ID
+      - FIREBASE_PROJECT_ID=$PROJECT_ID
+      - RESTORE_ADMIN_EMAIL=smarthub_peso@gmail.com
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        npm ci
+        node <<'NODE'
+        require('./src/db/installFirestoreMongoose');
+        const { connectFirestore } = require('./src/db/firestore');
+        const User = require('./src/models/user.model');
+        (async () => {
+          await connectFirestore();
+          const target = (process.env.RESTORE_ADMIN_EMAIL || 'smarthub_peso@gmail.com').toLowerCase();
+          const renamed = await User.findOne({ email: 'tickets.agos2026@gmail.com', role: 'admin' });
+          if (!renamed) {
+            const existing = await User.findOne({ email: target, role: 'admin' });
+            console.log(existing ? `Admin already at ${target}` : `No tickets.agos admin to restore`);
+            process.exit(0);
+          }
+          const clash = await User.findOne({ email: target });
+          if (clash && String(clash._id) !== String(renamed._id)) {
+            console.log(`Target ${target} already exists on another user — leaving tickets.agos as-is`);
+            process.exit(0);
+          }
+          renamed.email = target;
+          await renamed.save();
+          console.log(`Restored admin email to ${target}`);
+          process.exit(0);
+        })().catch(err => { console.error(err); process.exit(1); });
+        NODE
+
+timeout: 900s
+options:
+  logging: CLOUD_LOGGING_ONLY
+  machineType: E2_HIGHCPU_8

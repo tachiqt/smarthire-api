@@ -9,7 +9,7 @@ const Job = require('../models/job.model');
 const Company = require('../models/company.model');
 const Application = require('../models/application.model');
 const Document = require('../models/document.model');
-const JobCategory = require('../models/job-category.model');
+const JobCategory = require('../models/jobCategory.model');
 const Analytics = require('../models/analytics.model');
 
 async function verifyDatabase() {

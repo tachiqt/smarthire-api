@@ -7,6 +7,15 @@ const Banner = require('../models/banner.model');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const {
+  persistMulterFileToR2,
+  resolveStoredUrl,
+  isR2Key
+} = require('../utils/r2Storage');
+const {
+  createImageFileFilter,
+  normalizeImageUpload
+} = require('../utils/imageUpload');
 
 // Configure multer for template preview images
 const storage = multer.diskStorage({
@@ -26,20 +35,9 @@ const storage = multer.diskStorage({
 const upload = multer({
   storage,
   limits: {
-    fileSize: 5 * 1024 * 1024 // 5MB limit
+    fileSize: 5 * 1024 * 1024
   },
-  fileFilter: (req, file, cb) => {
-    const allowedTypes = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
-    if (allowedTypes.includes(file.mimetype)) {
-      cb(null, true);
-    } else {
-      cb(
-        new Error(
-          'Invalid file type. Only JPEG, PNG, GIF and WebP images are allowed.'
-        )
-      );
-    }
-  }
+  fileFilter: createImageFileFilter()
 });
 
 // Middleware for validation
@@ -390,6 +388,8 @@ router.post(
   auth,
   authorize(['admin']),
   upload.single('preview'),
+  normalizeImageUpload(),
+  persistMulterFileToR2('banner-templates'),
   async (req, res) => {
     try {
       if (!req.file) {
@@ -399,7 +399,11 @@ router.post(
         });
       }
 
-      const previewUrl = `/uploads/banner-templates/${req.file.filename}`;
+      const stored = resolveStoredUrl(req.file);
+      const previewUrl =
+        stored && (isR2Key(stored) || /^https?:\/\//i.test(stored))
+          ? stored
+          : `/uploads/banner-templates/${req.file.filename}`;
 
       res.json({
         success: true,

@@ -1,19 +1,94 @@
 const express = require('express');
 const router = express.Router();
 const { body, validationResult } = require('express-validator');
-const { auth, authorize } = require('../middleware/auth.middleware');
+const {
+  auth,
+  authDocumentFile,
+  authorize
+} = require('../middleware/auth.middleware');
 const Document = require('../models/document.model');
+const Application = require('../models/application.model');
+const Company = require('../models/company.model');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const pdsParser = require('../services/pds-parser.service');
 const PdsExtractedData = require('../models/pdsExtractedData.model');
 const Resume = require('../models/resume.model');
+const User = require('../models/user.model');
 const {
   generateResumeFromPds,
   generateResumeVariants,
   optimizeResumeForJob
 } = require('../services/resume-generator.service');
+const { chooseBestProfileFields } = require('../utils/mapResumeToProfile');
+const { normalizeResumeSkills } = require('../utils/resumeSkillsNormalizer');
+const { invalidate: invalidateMemoryCache } = require('../utils/memoryCache');
+
+function invalidateUserJobRecommendations(userId) {
+  if (!userId) return;
+  invalidateMemoryCache(`job-recs-v4:${String(userId)}`);
+}
+
+/** Prevent duplicate OpenAI resume parses for the same document. */
+const resumeProcessingInflight = new Map();
+
+function queueResumeProcessing(document, user, { localPath = null, force = true } = {}) {
+  const docId = String(document._id);
+  if (resumeProcessingInflight.has(docId)) {
+    return resumeProcessingInflight.get(docId);
+  }
+
+  const promise = (async () => {
+    try {
+      const { processResumeDocument } = require('../services/resumeAts.service');
+      const freshDoc = await Document.findById(document._id);
+      if (!freshDoc) {
+        throw new Error('Document not found for resume processing');
+      }
+      return processResumeDocument(freshDoc, user, { force, localPath });
+    } finally {
+      resumeProcessingInflight.delete(docId);
+    }
+  })();
+
+  resumeProcessingInflight.set(docId, promise);
+  return promise;
+}
+
+async function applyResumeFieldsToUser(userId, fields) {
+  const user = await User.findById(userId);
+  if (!user) return null;
+
+  let changed = false;
+  if (fields.summary) {
+    user.summary = fields.summary;
+    changed = true;
+  }
+  if (fields.experience?.length) {
+    user.experience = fields.experience;
+    changed = true;
+  }
+  if (fields.education?.length) {
+    user.education = fields.education;
+    changed = true;
+  }
+  if (fields.certification?.length) {
+    user.certification = fields.certification;
+    changed = true;
+  }
+
+  if (!changed) return null;
+
+  user.updatedAt = new Date();
+  await user.save();
+  return {
+    summary: user.summary || '',
+    experience: user.experience || [],
+    education: user.education || [],
+    certification: user.certification || []
+  };
+}
 
 async function isImageOnlyPDF(buffer, threshold = 0.8) {
   // Dynamically import the ESM module
@@ -37,6 +112,130 @@ async function isImageOnlyPDF(buffer, threshold = 0.8) {
   const ratio = imageOnlyPages / totalPages;
   console.log(`PDF: ${imageOnlyPages}/${totalPages} pages have no text`);
   return ratio >= threshold;
+}
+
+/**
+ * Build a Resume record without AI when AI parsing is unavailable.
+ * Uses PDF text + optional parsedData so Apply / View ATS still work.
+ */
+function buildFallbackResumeData({ rawText = '', parsedData = null, user }) {
+  const pi = parsedData?.personal_information || {};
+  const fullName =
+    pi.full_name ||
+    [user?.firstName, user?.lastName].filter(Boolean).join(' ') ||
+    'Applicant';
+  const email = pi.email || user?.email || '';
+  const phone = pi.phone || user?.phoneNumber || '';
+  const address =
+    pi.address ||
+    [user?.address?.street, user?.address?.city, user?.address?.province]
+      .filter(Boolean)
+      .join(', ') ||
+    '';
+
+  const summary =
+    parsedData?.professional_summary ||
+    (rawText
+      ? rawText.replace(/\s+/g, ' ').trim().slice(0, 500)
+      : 'Resume uploaded. AI optimization was unavailable; text was extracted from the PDF.');
+
+  const workExperience = Array.isArray(parsedData?.work_experience)
+    ? parsedData.work_experience.map(exp => ({
+        position: exp.position || '',
+        company: exp.company || '',
+        location: exp.location || '',
+        startDate: exp.start_date || '',
+        endDate: exp.end_date || '',
+        achievements: [
+          ...(exp.responsibilities || []),
+          ...(exp.achievements || [])
+        ].filter(Boolean)
+      }))
+    : [];
+
+  const education = Array.isArray(parsedData?.education)
+    ? parsedData.education.map(ed => ({
+        degree: ed.degree || '',
+        institution: ed.institution || '',
+        location: ed.location || '',
+        graduationYear: ed.graduation_year || '',
+        honors: ed.honors || ''
+      }))
+    : [];
+
+  const softSkills = Array.isArray(parsedData?.soft_skills)
+    ? parsedData.soft_skills
+    : [];
+
+  return normalizeResumeSkills({
+    personalInfo: {
+      fullName,
+      professionalTitle: pi.professional_title || 'Professional',
+      email,
+      phone,
+      address,
+      linkedin: pi.linkedin || '',
+      portfolio: pi.portfolio || ''
+    },
+    professionalSummary: summary,
+    coreCompetencies: softSkills.slice(0, 12),
+    skillCategories: (parsedData?.skill_categories || []).map(cat => ({
+      name: cat.name || '',
+      skills: cat.skills || []
+    })),
+    workExperience,
+    education,
+    technicalSkills: {
+      programmingLanguages:
+        parsedData?.technical_skills?.programming_languages || [],
+      frameworksLibraries:
+        parsedData?.technical_skills?.frameworks_libraries || [],
+      toolsPlatforms: parsedData?.technical_skills?.tools_platforms || [],
+      databases: parsedData?.technical_skills?.databases || [],
+      other: parsedData?.technical_skills?.other || []
+    },
+    certifications: Array.isArray(parsedData?.certifications)
+      ? parsedData.certifications
+      : [],
+    projects: Array.isArray(parsedData?.projects) ? parsedData.projects : [],
+    atsOptimization: {
+      atsScore: softSkills.length || workExperience.length ? 55 : 40,
+      keywordDensity: 'Basic',
+      suggestions: [
+        'AI optimization was unavailable. Your uploaded PDF is still valid for job applications.'
+      ],
+      industryKeywords: []
+    },
+    metadata: {
+      generatedAt: new Date().toISOString(),
+      sourceType: 'fallback_text_extract',
+      optimizationLevel: 'basic',
+      keywordCount: softSkills.length
+    }
+  });
+}
+
+async function ensureResumeForDocument(document, user) {
+  let resume = await Resume.findOne({
+    userId: user._id,
+    documentId: document._id
+  }).sort({ createdAt: -1 });
+
+  const weak =
+    !resume ||
+    (resume.metadata?.atsScore || 0) <= 45 ||
+    !(resume.resumeData?.workExperience || []).length ||
+    /AI optimization was unavailable/i.test(
+      resume.resumeData?.professionalSummary || ''
+    ) ||
+    resume.resumeData?.metadata?.sourceType === 'fallback_text_extract';
+
+  if (resume && !weak) return resume;
+
+  // AI-only upgrade — never invent sections locally
+  const { processResumeDocument } = require('../services/resumeAts.service');
+  const result = await processResumeDocument(document, user, { force: true });
+  return result.resume;
 }
 
 /**
@@ -212,7 +411,7 @@ const normalizePdsStructure = data => {
   };
 
   // Map the cleaned data to the normalized structure
-  // Handle both snake_case (from Gemini) and camelCase (legacy) field names
+  // Handle both snake_case (from OpenAI) and camelCase (legacy) field names
 
   // Personal Information mapping
   const personalData =
@@ -516,7 +715,37 @@ const storage = multer.diskStorage({
   }
 });
 
-const upload = multer({ storage });
+const upload = multer({
+  storage,
+  limits: { fileSize: 15 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    const allowedPdf =
+      file.mimetype === 'application/pdf' && ext === '.pdf';
+    const allowedDoc =
+      (file.mimetype === 'application/msword' ||
+        file.mimetype ===
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+        ext === '.doc' ||
+        ext === '.docx') &&
+      (ext === '.doc' || ext === '.docx');
+
+    if (allowedPdf || allowedDoc) {
+      return cb(null, true);
+    }
+
+    cb(new Error('Only PDF, DOC, or DOCX documents are allowed'));
+  }
+});
+
+const {
+  isR2Enabled,
+  isR2Key,
+  persistMulterFileToR2,
+  resolveStoredUrl,
+  streamToResponse,
+  deleteStoredFile
+} = require('../utils/r2Storage');
 
 // Middleware for validation
 const validate = (req, res, next) => {
@@ -528,7 +757,10 @@ const validate = (req, res, next) => {
 };
 
 // Upload document
-router.post('/', [auth, upload.single('file')], async (req, res) => {
+router.post(
+  '/',
+  [auth, upload.single('file'), persistMulterFileToR2('documents')],
+  async (req, res) => {
   try {
     if (!req.file) {
       return res.status(400).json({ message: 'No file uploaded' });
@@ -553,15 +785,15 @@ router.post('/', [auth, upload.single('file')], async (req, res) => {
     const doc = new Document({
       userId: req.user._id,
       title: req.file.originalname,
-      fileUrl: req.file.path,
+      fileUrl: resolveStoredUrl(req.file),
       type: req.body.type
     });
     await doc.save();
 
-    // --- PDS PDF processing with GoogleGenerativeAI + pdf-parse ---
+    // --- PDS PDF processing with OpenAI + pdf-parse ---
     if (doc.type === 'pds' && req.file.mimetype === 'application/pdf') {
       const pdf = require('pdf-parse');
-      const { GoogleGenerativeAI } = require('@google/generative-ai');
+      const { generateText, parseJsonFromModelText } = require('../utils/llmClient');
       const outputDir = path.join('uploads', 'pds', doc._id.toString());
 
       if (!fs.existsSync(outputDir)) {
@@ -579,10 +811,6 @@ router.post('/', [auth, upload.single('file')], async (req, res) => {
         console.log(
           `✅ Extracted text from PDF (${rawText.length} characters)`
         );
-
-        // Initialize GoogleGenerativeAI
-        const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-        const model = genAI.getGenerativeModel({ model: 'gemini-2.0-flash' });
 
         // Create the prompt for PDS parsing
         const prompt = `
@@ -771,27 +999,16 @@ ${rawText}
 
 Return ONLY the JSON object as output.`;
 
-        console.log('🤖 Processing with GoogleGenerativeAI...');
+        console.log('🤖 Processing PDS with OpenAI...');
+        const { text: responseText } = await generateText(prompt, { json: true });
+        console.log('✅ Received response from OpenAI');
 
-        // Generate content using Gemini
-        const result = await model.generateContent(prompt);
-        const responseText = result.response.text();
-
-        console.log('✅ Received response from Gemini');
-
-        // Parse the JSON response
         let parsedData;
         try {
-          // Clean the response text to extract JSON
-          const jsonMatch = responseText.match(/\{[\s\S]*\}/);
-          if (jsonMatch) {
-            parsedData = JSON.parse(jsonMatch[0]);
-          } else {
-            parsedData = JSON.parse(responseText);
-          }
+          parsedData = parseJsonFromModelText(responseText);
         } catch (parseError) {
           console.error(
-            '⚠️ Failed to parse Gemini response as JSON:',
+            '⚠️ Failed to parse OpenAI response as JSON:',
             parseError
           );
           console.error('Raw response:', responseText);
@@ -934,6 +1151,7 @@ Return ONLY the JSON object as output.`;
         console.log('📊 Data structure keys:', Object.keys(normalizedData));
         console.log('📊 Document ID:', doc._id);
         console.log('📊 User ID:', doc.userId);
+        invalidateUserJobRecommendations(doc.userId);
       } catch (error) {
         console.error('❌ Error processing PDS:', error);
         // Don't fail the entire upload if PDS processing fails
@@ -943,342 +1161,46 @@ Return ONLY the JSON object as output.`;
       }
     }
 
-    // --- Resume/CV processing with GoogleGenerativeAI ---
-    if (doc.type === 'resume' && req.file.mimetype === 'application/pdf') {
-      const pdf = require('pdf-parse');
-      const { GoogleGenerativeAI } = require('@google/generative-ai');
-      const outputDir = path.join('uploads', 'resume', doc._id.toString());
+    // --- Resume/CV processing (PDF + DOCX) via OpenAI only ---
+    const resumeMimeOk =
+      req.file.mimetype === 'application/pdf' ||
+      req.file.mimetype ===
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+      req.file.mimetype === 'application/msword' ||
+      /\.(pdf|docx?)$/i.test(req.file.originalname || '') ||
+      /\.(pdf|docx?)$/i.test(req.file.path || '');
 
-      if (!fs.existsSync(outputDir)) {
-        fs.mkdirSync(outputDir, { recursive: true });
-      }
-
-      try {
-        console.log('📄 Starting Resume/CV PDF processing...');
-
-        // Read PDF file and extract text
-        const dataBuffer = fs.readFileSync(req.file.path);
-        const pdfData = await pdf(dataBuffer);
-        const rawText = pdfData.text;
-
-        console.log(
-          `✅ Extracted text from Resume/CV (${rawText.length} characters)`
-        );
-
-        // Initialize GoogleGenerativeAI
-        const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-        const model = genAI.getGenerativeModel({ model: 'gemini-2.0-flash' });
-
-        // Create the prompt for Resume parsing and extraction
-        const extractPrompt = `
-You are an expert Resume/CV parser and ATS specialist. Extract all information from the following resume text and convert it into a structured JSON format.
-
-**IMPORTANT**: Only extract skills that are ACTUALLY present in the resume. Do NOT invent or assume technical skills.
-
-Extract and organize the information into these sections:
-- personal_information (name, contact details, address, professional title/headline)
-- professional_summary (career summary or objective statement)
-- work_experience (job history with positions, companies, dates, responsibilities, achievements)
-- education (degrees, institutions, graduation dates, honors)
-- skills (ONLY extract skills explicitly mentioned in the resume - for non-technical resumes, focus on soft skills, languages, and professional competencies)
-- certifications (professional certifications and licenses)
-- projects (if any)
-- awards_and_honors (if any)
-- volunteer_work (if any)
-- references (if any)
-
-Return the data in this JSON structure:
-{
-  "personal_information": {
-    "full_name": "string",
-    "email": "string",
-    "phone": "string",
-    "address": "string",
-    "linkedin": "string",
-    "portfolio": "string",
-    "professional_title": "string"
-  },
-  "professional_summary": "string",
-  "work_experience": [
-    {
-      "position": "string",
-      "company": "string",
-      "location": "string",
-      "start_date": "MM/YYYY",
-      "end_date": "MM/YYYY or Present",
-      "responsibilities": ["string"],
-      "achievements": ["string"]
-    }
-  ],
-  "education": [
-    {
-      "degree": "string",
-      "institution": "string",
-      "location": "string",
-      "graduation_year": "YYYY",
-      "gpa": "string",
-      "honors": "string"
-    }
-  ],
-  "technical_skills": {
-    "programming_languages": [],
-    "frameworks_libraries": [],
-    "tools_platforms": [],
-    "databases": [],
-    "other": []
-  },
-  "soft_skills": ["string"],
-  "languages": [
-    {
-      "language": "string",
-      "proficiency": "string"
-    }
-  ],
-  "certifications": [
-    {
-      "name": "string",
-      "issuer": "string",
-      "date_obtained": "MM/YYYY",
-      "credential_id": "string"
-    }
-  ],
-  "projects": [
-    {
-      "name": "string",
-      "description": "string",
-      "technologies": ["string"],
-      "link": "string"
-    }
-  ],
-  "awards_honors": ["string"],
-  "volunteer_work": [
-    {
-      "organization": "string",
-      "role": "string",
-      "duration": "string",
-      "description": "string"
-    }
-  ],
-  "references": [
-    {
-      "name": "string",
-      "title": "string",
-      "company": "string",
-      "phone": "string",
-      "email": "string"
-    }
-  ]
-}
-
-Resume text to parse:
-
-${rawText}
-
-Return ONLY the JSON object as output.`;
-
-        console.log('🤖 Processing Resume with GoogleGenerativeAI...');
-
-        // Generate content using Gemini
-        const extractResult = await model.generateContent(extractPrompt);
-        const extractResponseText = extractResult.response.text();
-
-        console.log('✅ Received extraction response from Gemini');
-
-        // Parse the JSON response
-        let extractedData;
-        try {
-          const jsonMatch = extractResponseText.match(/\{[\s\S]*\}/);
-          if (jsonMatch) {
-            extractedData = JSON.parse(jsonMatch[0]);
-          } else {
-            extractedData = JSON.parse(extractResponseText);
-          }
-        } catch (parseError) {
-          console.error(
-            '⚠️ Failed to parse Gemini response as JSON:',
-            parseError
+    let resumeProcessingError = null;
+    if ((doc.type === 'resume' || doc.type === 'cv') && resumeMimeOk) {
+      console.log('📄 Queuing Resume/CV AI processing (OpenAI)...');
+      const localPath = req.file.path;
+      const userId = doc.userId;
+      queueResumeProcessing(doc, req.user, { force: true, localPath })
+        .then(result => {
+          console.log(
+            `✅ Resume processed via ${result.source}; ATS ${result.atsResumeData?.atsOptimization?.atsScore || 0}`
           );
-          console.error('Raw response:', extractResponseText);
-          throw new Error('Failed to parse resume data from AI response');
-        }
-
-        console.log('✅ Successfully extracted resume data');
-
-        // Save extracted data
-        const extractedDataPath = path.join(outputDir, 'extracted_data.json');
-        fs.writeFileSync(
-          extractedDataPath,
-          JSON.stringify(extractedData, null, 2),
-          'utf-8'
-        );
-
-        // Now generate ATS-optimized version
-
-        const atsPrompt = `
-You are an ATS (Applicant Tracking System) optimization expert. Create an ATS-compliant, professionally formatted resume from the following extracted resume data.
-
-**CRITICAL**: Only include technical skills (programming languages, frameworks, databases, etc.) if they are ACTUALLY present in the extracted data. For non-technical resumes, focus on soft skills, professional competencies, and industry-specific skills instead.
-
-Guidelines for ATS optimization:
-1. Use clear, standard section headings (e.g., "Professional Experience", "Education", "Skills")
-2. Include industry-relevant keywords and action verbs
-3. Format dates consistently (MM/YYYY format)
-4. Use bullet points for clarity
-5. Quantify achievements where possible (numbers, percentages, metrics)
-6. Optimize professional summary with target keywords
-7. Group skills by category for better parsing
-8. Ensure proper formatting for ATS parsing (avoid tables, images, complex formatting)
-9. **Do NOT fabricate or add technical skills that are not in the original resume**
-
-Extracted resume data:
-${JSON.stringify(extractedData, null, 2)}
-
-Generate an ATS-optimized resume in this JSON structure:
-{
-  "personalInfo": {
-    "fullName": "string",
-    "professionalTitle": "string",
-    "email": "string",
-    "phone": "string",
-    "address": "string",
-    "linkedin": "string",
-    "portfolio": "string"
-  },
-  "professionalSummary": "ATS-optimized professional summary with keywords (2-3 sentences)",
-  "coreCompetencies": ["skill1", "skill2", "skill3"],
-  "workExperience": [
-    {
-      "position": "string",
-      "company": "string",
-      "location": "string",
-      "startDate": "MM/YYYY",
-      "endDate": "MM/YYYY or Present",
-      "achievements": [
-        "Achievement 1 with quantifiable results",
-        "Achievement 2 with impact metrics",
-        "Achievement 3 highlighting skills"
-      ]
-    }
-  ],
-  "education": [
-    {
-      "degree": "string",
-      "institution": "string",
-      "location": "string",
-      "graduationYear": "YYYY",
-      "honors": "string"
-    }
-  ],
-  "technicalSkills": {
-    "programmingLanguages": [],
-    "frameworksLibraries": [],
-    "toolsPlatforms": [],
-    "databases": [],
-    "other": []
-  },
-  "certifications": [
-    {
-      "name": "string",
-      "issuer": "string",
-      "dateObtained": "MM/YYYY",
-      "credentialId": "string"
-    }
-  ],
-  "projects": [
-    {
-      "name": "string",
-      "description": "string",
-      "technologies": ["string"],
-      "link": "string"
-    }
-  ],
-  "atsOptimization": {
-    "atsScore": 85,
-    "keywordDensity": "Optimal",
-    "suggestions": ["suggestion1", "suggestion2"],
-    "industryKeywords": ["keyword1", "keyword2"]
-  },
-  "metadata": {
-    "generatedAt": "${new Date().toISOString()}",
-    "sourceType": "uploaded_resume",
-    "optimizationLevel": "professional",
-    "keywordCount": 45
-  }
-}
-
-Return ONLY the JSON object as output.`;
-
-        const atsResult = await model.generateContent(atsPrompt);
-        const atsResponseText = atsResult.response.text();
-
-        console.log('✅ Received ATS-optimized resume from Gemini');
-
-        // Parse the ATS-optimized resume
-        let atsResumeData;
-        try {
-          const jsonMatch = atsResponseText.match(/\{[\s\S]*\}/);
-          if (jsonMatch) {
-            atsResumeData = JSON.parse(jsonMatch[0]);
-          } else {
-            atsResumeData = JSON.parse(atsResponseText);
-          }
-        } catch (parseError) {
-          console.error(
-            '⚠️ Failed to parse ATS resume response as JSON:',
-            parseError
-          );
-          console.error('Raw response:', atsResponseText);
-          throw new Error('Failed to parse ATS resume from AI response');
-        }
-
-        console.log('✅ Successfully generated ATS-optimized resume');
-
-        // Save ATS-optimized resume
-        const atsResumePath = path.join(outputDir, 'ats_resume.json');
-        fs.writeFileSync(
-          atsResumePath,
-          JSON.stringify(atsResumeData, null, 2),
-          'utf-8'
-        );
-
-        // Save to Resume model in database
-        const resume = await Resume.create({
-          userId: doc.userId,
-          documentId: doc._id,
-          resumeData: atsResumeData,
-          metadata: {
-            generatedAt: new Date(),
-            atsOptimized: true,
-            sourceType: 'uploaded_resume',
-            targetIndustry: 'General',
-            targetRole: 'Professional',
-            keywordCount: atsResumeData.metadata?.keywordCount || 0,
-            atsScore: atsResumeData.atsOptimization?.atsScore || 0
-          },
-          status: 'generated'
+          invalidateUserJobRecommendations(userId);
+        })
+        .catch(error => {
+          console.error('❌ Background Resume/CV AI processing failed:', error);
         });
-
-        console.log('✅ ATS-optimized resume saved with ID:', resume._id);
-        console.log(
-          '📊 Resume ATS Score:',
-          atsResumeData.atsOptimization?.atsScore || 'N/A'
-        );
-
-        // Save extracted data to document for reference
-        doc.parsedData = extractedData;
-        await doc.save();
-
-        console.log('✅ Successfully processed Resume/CV');
-      } catch (error) {
-        console.error('❌ Error processing Resume/CV:', error);
-        // Don't fail the entire upload if resume processing fails
-        console.log(
-          '⚠️ Continuing with document upload despite Resume/CV processing error'
-        );
-      }
     }
 
-    res.status(201).json(doc);
+    const responsePayload = doc.toObject ? doc.toObject() : { ...doc };
+    if (doc._profileUpdated) {
+      responsePayload.profileUpdated = true;
+      responsePayload.profile = doc._profileUpdated;
+    }
+    if ((doc.type === 'resume' || doc.type === 'cv') && resumeMimeOk) {
+      responsePayload.aiProcessingPending = true;
+    }
+    if (resumeProcessingError) {
+      responsePayload.aiProcessingFailed = true;
+      responsePayload.aiProcessingError = resumeProcessingError;
+    }
+
+    res.status(201).json(responsePayload);
   } catch (error) {
     console.log({ error });
     res
@@ -1367,8 +1289,13 @@ router.get('/pds-data/:documentId', auth, async (req, res) => {
   }
 });
 
-// Debug endpoint to see all PDS extracted data for a user
-router.get('/pds-data-debug', auth, async (req, res) => {
+// Debug endpoint to see all PDS extracted data for a user (development only)
+router.get('/pds-data-debug', auth, (req, res, next) => {
+  if (process.env.NODE_ENV === 'production') {
+    return res.status(404).json({ message: 'Not found' });
+  }
+  next();
+}, async (req, res) => {
   try {
     const allPdsData = await PdsExtractedData.find({
       userId: req.user._id
@@ -1400,8 +1327,13 @@ router.get('/pds-data-debug', auth, async (req, res) => {
   }
 });
 
-// Cleanup endpoint to remove duplicate/old PDS data entries
-router.delete('/pds-data-cleanup', auth, async (req, res) => {
+// Cleanup endpoint to remove duplicate/old PDS data entries (development only)
+router.delete('/pds-data-cleanup', auth, (req, res, next) => {
+  if (process.env.NODE_ENV === 'production') {
+    return res.status(404).json({ message: 'Not found' });
+  }
+  next();
+}, async (req, res) => {
   try {
     const allPdsData = await PdsExtractedData.find({
       userId: req.user._id
@@ -1479,6 +1411,77 @@ router.delete('/pds-data-cleanup', auth, async (req, res) => {
     console.error('❌ Error in PDS cleanup endpoint:', error);
     res.status(500).json({
       message: 'Error during cleanup',
+      error: error.message
+    });
+  }
+});
+
+// Download / view document file (auth + ACL)
+router.get('/:id/file', authDocumentFile, async (req, res) => {
+  try {
+    const document = await Document.findById(req.params.id);
+    if (!document) {
+      return res.status(404).json({ message: 'Document not found' });
+    }
+
+    const isOwner =
+      document.userId.toString() === req.user._id.toString();
+    let allowed = isOwner || req.user.role === 'admin';
+
+    if (!allowed && req.user.role === 'employer') {
+      const linked = await Application.findOne({
+        $or: [
+          { resumeId: document._id },
+          { pdsId: document._id },
+          { additionalDocuments: document._id }
+        ]
+      }).populate('jobId', 'companyId');
+
+      if (linked?.jobId?.companyId) {
+        const company = await Company.findOne({
+          _id: linked.jobId.companyId,
+          adminId: req.user._id
+        });
+        allowed = !!company;
+      }
+    }
+
+    if (!allowed) {
+      return res
+        .status(403)
+        .json({ message: 'Not authorized to access this document' });
+    }
+
+    // GCS (or legacy r2: / public object URL)
+    if (isR2Enabled() && isR2Key(document.fileUrl)) {
+      try {
+        await streamToResponse(document.fileUrl, res, {
+          filename: document.title || 'document',
+          disposition: 'inline'
+        });
+        return;
+      } catch (gcsErr) {
+        console.error('GCS stream failed, trying local fallback:', gcsErr.message);
+      }
+    }
+
+    const relative = (document.fileUrl || '')
+      .replace(/^\/+/, '')
+      .replace(/\\/g, '/');
+    const absolute = path.resolve(process.cwd(), relative);
+
+    if (!absolute.startsWith(path.resolve(process.cwd(), 'uploads'))) {
+      return res.status(400).json({ message: 'Invalid document path' });
+    }
+
+    if (!fs.existsSync(absolute)) {
+      return res.status(404).json({ message: 'File not found on server' });
+    }
+
+    return res.sendFile(absolute);
+  } catch (error) {
+    res.status(500).json({
+      message: 'Error serving document file',
       error: error.message
     });
   }
@@ -1578,10 +1581,8 @@ router.delete('/:id', auth, async (req, res) => {
         .json({ message: 'Not authorized to delete this document' });
     }
 
-    // Delete file from storage
-    if (fs.existsSync(document.fileUrl)) {
-      fs.unlinkSync(document.fileUrl);
-    }
+    // Delete file from storage (R2 and/or local)
+    await deleteStoredFile(document.fileUrl);
 
     await Document.findByIdAndDelete(req.params.id);
     res.json({ message: 'Document deleted successfully' });
@@ -1673,11 +1674,56 @@ router.get('/resume/:documentId', auth, async (req, res) => {
     console.log(`🔍 Looking for saved resume for document: ${documentId}`);
     console.log(`👤 User ID: ${req.user._id}`);
 
-    // Find the saved resume
-    const resume = await Resume.findOne({
+    if (!require('mongoose').isValidObjectId(documentId)) {
+      return res.status(400).json({ message: 'Invalid document ID' });
+    }
+
+    // Find the saved resume (upgrade weak/incomplete extracts automatically)
+    let resume = await Resume.findOne({
       userId: req.user._id,
       documentId: documentId
     }).sort({ createdAt: -1 });
+
+    const document = await Document.findOne({
+      _id: documentId,
+      userId: req.user._id
+    });
+
+    if (!document) {
+      return res.status(404).json({
+        message: 'Document not found',
+        debug: { documentId, userId: req.user._id }
+      });
+    }
+
+    if (document.type === 'resume' || document.type === 'cv') {
+      const docKey = String(documentId);
+      if (resumeProcessingInflight.has(docKey)) {
+        return res.status(202).json({
+          success: false,
+          processing: true,
+          message:
+            'AI resume parsing is still in progress. Please wait a moment and try again.'
+        });
+      }
+
+      const weak =
+        !resume ||
+        (resume.metadata?.atsScore || 0) <= 45 ||
+        !(resume.resumeData?.workExperience || []).length ||
+        /AI optimization was unavailable/i.test(
+          resume.resumeData?.professionalSummary || ''
+        );
+      if (weak) {
+        console.log(
+          `⚠️ Incomplete ATS resume — reprocessing document ${documentId}`
+        );
+        const result = await queueResumeProcessing(document, req.user, {
+          force: true
+        });
+        resume = result?.resume || resume;
+      }
+    }
 
     if (!resume) {
       console.log(`❌ No saved resume found for document: ${documentId}`);
@@ -1707,6 +1753,66 @@ router.get('/resume/:documentId', auth, async (req, res) => {
     console.error('Error fetching saved resume:', error);
     res.status(500).json({
       message: 'Failed to fetch saved resume',
+      error: error.message
+    });
+  }
+});
+
+// Force reprocess resume with structured parser + OpenAI (when available)
+router.post('/resume/:documentId/reprocess', auth, async (req, res) => {
+  try {
+    const { processResumeDocumentById } = require('../services/resumeAts.service');
+    const result = await processResumeDocumentById(
+      req.params.documentId,
+      req.user,
+      { force: true }
+    );
+    res.json({
+      success: true,
+      message: 'Resume reprocessed successfully',
+      source: result.source,
+      resume: result.atsResumeData,
+      metadata: result.resume.metadata,
+      profileUpdated: !!result.profile,
+      profile: result.profile || null
+    });
+  } catch (error) {
+    console.error('Error reprocessing resume:', error);
+    res.status(error.status || 500).json({
+      message: error.message || 'Failed to reprocess resume',
+      error: error.message
+    });
+  }
+});
+
+// Apply parsed resume data to applicant profile (experience / education / certs / summary)
+router.post('/resume/:documentId/apply-to-profile', auth, async (req, res) => {
+  try {
+    const { processResumeDocumentById } = require('../services/resumeAts.service');
+    const result = await processResumeDocumentById(
+      req.params.documentId,
+      req.user,
+      { force: true }
+    );
+
+    if (!result.profile) {
+      return res.status(422).json({
+        message:
+          'Could not extract profile fields from this resume. Re-upload a clearer text-based PDF/DOCX.'
+      });
+    }
+
+    res.json({
+      success: true,
+      message: 'Profile updated from resume',
+      profile: result.profile,
+      source: result.source,
+      atsScore: result.resume.metadata?.atsScore
+    });
+  } catch (error) {
+    console.error('Error applying resume to profile:', error);
+    res.status(error.status || 500).json({
+      message: 'Failed to apply resume to profile',
       error: error.message
     });
   }

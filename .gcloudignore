@@ -1,0 +1,9 @@
+# Ignore local env and uploads for Cloud Build context
+.git
+.env
+.env.*
+uploads
+node_modules
+Document/*.pdf
+.specify
+.cursor

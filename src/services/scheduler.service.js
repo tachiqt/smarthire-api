@@ -1,116 +1,166 @@
 const cron = require('node-cron');
 const jobRecommendationService = require('./job-recommendation.service');
-const jobMatcher = require('./job-matcher.service');
 const emailService = require('./email.service');
+const {
+  sendDueScheduledCampaigns
+} = require('./campaign-email.service');
+const User = require('../models/user.model');
+const Company = require('../models/company.model');
 const Job = require('../models/job.model');
 const Application = require('../models/application.model');
+const { getClientUrl } = require('../utils/getClientUrl');
 
 class SchedulerService {
   constructor() {
     this.jobs = new Map();
   }
 
-  // Initialize all scheduled tasks
   initialize() {
-    // Generate job recommendations every Monday at 9 AM
     this.scheduleJobRecommendations('0 9 * * 1');
-
-    // Check for expiring jobs daily at midnight
     this.scheduleExpiringJobsCheck('0 0 * * *');
-
-    // Clean up old applications weekly
     this.scheduleApplicationCleanup('0 0 * * 0');
+    // Promo / newsletter / event campaigns every 5 minutes
+    this.scheduleCampaignSends('*/5 * * * *');
+
+    console.log(
+      '[scheduler] Initialized: weekly digests, expiring jobs, application cleanup, scheduled campaigns (every 5m)'
+    );
   }
 
-  // Schedule job recommendations
   scheduleJobRecommendations(cronExpression) {
-    const job = cron.schedule(cronExpression, async () => {
-      try {
-        console.log('Generating job recommendations...');
-        await jobRecommendationService.generateRecommendations();
-        console.log('Job recommendations generated successfully');
-      } catch (error) {
-        console.error('Error generating job recommendations:', error);
-      }
-    });
+    const job = cron.schedule(
+      cronExpression,
+      async () => {
+        try {
+          console.log('[scheduler] Weekly low-cost job digests — starting…');
+          const summary =
+            await jobRecommendationService.generateRecommendations();
+          console.log(
+            '[scheduler] Weekly low-cost job digests — finished:',
+            summary
+          );
+        } catch (error) {
+          console.error(
+            '[scheduler] Weekly job recommendation emails failed:',
+            error
+          );
+        }
+      },
+      { timezone: 'Asia/Manila' }
+    );
 
     this.jobs.set('jobRecommendations', job);
   }
 
-  // Schedule expiring jobs check
-  scheduleExpiringJobsCheck(cronExpression) {
-    const job = cron.schedule(cronExpression, async () => {
-      try {
-        console.log('Checking for expiring jobs...');
-        const expiringJobs = await Job.find({
-          status: 'active',
-          expiryDate: {
-            $gt: new Date(),
-            $lt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000) // Expiring in next 7 days
+  scheduleCampaignSends(cronExpression) {
+    const job = cron.schedule(
+      cronExpression,
+      async () => {
+        try {
+          const results = await sendDueScheduledCampaigns();
+          if (results.length) {
+            console.log(
+              `[scheduler] Scheduled campaigns processed: ${results.length}`,
+              results
+            );
           }
-        });
-
-        for (const job of expiringJobs) {
-          // Update job status to 'expiring'
-          job.status = 'expiring';
-          await job.save();
-
-          // Notify employer
-          const company = await Company.findById(job.companyId);
-          if (company && company.adminId) {
-            const employer = await User.findById(company.adminId);
-            if (employer) {
-              await emailService.sendEmail(
-                employer.email,
-                `Job Posting Expiring Soon: ${job.title}`,
-                `
-                  <h2>Job Posting Expiring Soon</h2>
-                  <p>Your job posting "${job.title}" will expire in ${Math.ceil(
-                  (job.expiryDate - new Date()) / (24 * 60 * 60 * 1000)
-                )} days.</p>
-                  <p>Click here to extend the posting: <a href="${
-                    process.env.FRONTEND_URL
-                  }/jobs/${job._id}/edit">Extend Job Posting</a></p>
-                `
-              );
-            }
-          }
+        } catch (error) {
+          console.error('[scheduler] Campaign send cron failed:', error);
         }
-      } catch (error) {
-        console.error('Error checking expiring jobs:', error);
-      }
-    });
+      },
+      { timezone: 'Asia/Manila' }
+    );
+
+    this.jobs.set('scheduledCampaigns', job);
+  }
+
+  scheduleExpiringJobsCheck(cronExpression) {
+    const job = cron.schedule(
+      cronExpression,
+      async () => {
+        try {
+          console.log('Checking for expiring jobs...');
+          const expiringJobs = await Job.find({
+            status: 'active',
+            expiryDate: {
+              $gt: new Date(),
+              $lt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
+            }
+          });
+
+          const baseUrl = getClientUrl();
+
+          for (const jobDoc of expiringJobs) {
+            jobDoc.status = 'expiring';
+            await jobDoc.save();
+
+            const company = await Company.findById(jobDoc.companyId);
+            if (!company?.adminId) continue;
+
+            const employer = await User.findById(company.adminId);
+            if (!employer?.email) continue;
+
+            const daysLeft = Math.ceil(
+              (jobDoc.expiryDate - new Date()) / (24 * 60 * 60 * 1000)
+            );
+            const editUrl = `${baseUrl}/dashboard/employer/jobs/${jobDoc._id}/edit`;
+
+            await emailService.sendCustomEmail(
+              employer.email,
+              `Job posting expiring soon: ${jobDoc.title}`,
+              `
+                <h2>Job posting expiring soon</h2>
+                <p>Hi ${employer.firstName || 'there'},</p>
+                <p>Your job posting "<strong>${jobDoc.title}</strong>" will expire in <strong>${daysLeft}</strong> day(s).</p>
+                <p><a href="${editUrl}">Extend or edit this posting</a></p>
+              `,
+              [
+                `Job posting expiring soon: ${jobDoc.title}`,
+                '',
+                `Hi ${employer.firstName || 'there'},`,
+                `Your job "${jobDoc.title}" expires in ${daysLeft} day(s).`,
+                `Extend: ${editUrl}`,
+                '',
+                '— SmartHire Hub'
+              ].join('\n')
+            );
+          }
+        } catch (error) {
+          console.error('Error checking expiring jobs:', error);
+        }
+      },
+      { timezone: 'Asia/Manila' }
+    );
 
     this.jobs.set('expiringJobsCheck', job);
   }
 
-  // Schedule application cleanup
   scheduleApplicationCleanup(cronExpression) {
-    const job = cron.schedule(cronExpression, async () => {
-      try {
-        console.log('Cleaning up old applications...');
-        const sixMonthsAgo = new Date();
-        sixMonthsAgo.setMonth(sixMonthsAgo.getMonth() - 6);
+    const job = cron.schedule(
+      cronExpression,
+      async () => {
+        try {
+          console.log('Cleaning up old applications...');
+          const sixMonthsAgo = new Date();
+          sixMonthsAgo.setMonth(sixMonthsAgo.getMonth() - 6);
 
-        // Archive old applications
-        await Application.updateMany(
-          {
-            status: { $in: ['rejected', 'withdrawn'] },
-            updatedAt: { $lt: sixMonthsAgo }
-          },
-          {
-            $set: { isArchived: true }
-          }
-        );
-      } catch (error) {
-        console.error('Error cleaning up applications:', error);
-      }
-    });
+          await Application.updateMany(
+            {
+              status: { $in: ['rejected', 'withdrawn'] },
+              updatedAt: { $lt: sixMonthsAgo }
+            },
+            { $set: { isArchived: true } }
+          );
+        } catch (error) {
+          console.error('Error cleaning up applications:', error);
+        }
+      },
+      { timezone: 'Asia/Manila' }
+    );
 
     this.jobs.set('applicationCleanup', job);
   }
 
-  // Stop all scheduled tasks
   stopAll() {
     for (const [name, job] of this.jobs) {
       job.stop();
@@ -119,7 +169,6 @@ class SchedulerService {
     this.jobs.clear();
   }
 
-  // Get status of all scheduled tasks
   getStatus() {
     const status = {};
     for (const [name, job] of this.jobs) {

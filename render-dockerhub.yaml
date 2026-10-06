@@ -1,0 +1,58 @@
+# SmartJob API — Render Blueprint (Docker Hub pre-built image)
+# Dashboard: New → Blueprint → paste or connect repo → select this file
+#
+# Image: docker.io/tachiqtt/smarthirehubbackend:1.0.0
+# Deploy smarthire-web separately (IntelliHire-Client/render-dockerhub.yaml)
+
+services:
+  - type: web
+    name: smarthire-api
+    runtime: image
+    plan: starter
+    region: singapore
+    healthCheckPath: /
+    image:
+      url: docker.io/tachiqtt/smarthirehubbackend:1.0.0
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: '5000'
+      - key: MONGODB_URI
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_MODEL
+        value: gpt-4o-mini
+      - key: CLIENT_URL
+        sync: false
+      - key: FRONTEND_URL
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: EMAIL_HOST
+        sync: false
+      - key: EMAIL_PORT
+        value: '587'
+      - key: EMAIL_USER
+        sync: false
+      - key: EMAIL_PASS
+        sync: false
+      - key: EMAIL_FROM
+        sync: false
+      - key: R2_ACCOUNT_ID
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_BUCKET
+        sync: false
+      - key: R2_PUBLIC_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: RATE_LIMIT_ENABLED
+        value: 'true'

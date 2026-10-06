@@ -83,6 +83,9 @@ const applicantRankingSchema = new mongoose.Schema(
           percentage: Number,
           matchedCriteria: String,
           details: String,
+          explanation: String,
+          relevantItems: [String],
+          excludedItems: [String],
           enabled: Boolean
         },
         experience: {
@@ -93,6 +96,9 @@ const applicantRankingSchema = new mongoose.Schema(
           percentage: Number,
           matchedCriteria: String,
           details: String,
+          explanation: String,
+          relevantItems: [String],
+          excludedItems: [String],
           enabled: Boolean
         },
         training: {
@@ -103,6 +109,9 @@ const applicantRankingSchema = new mongoose.Schema(
           percentage: Number,
           matchedCriteria: String,
           details: String,
+          explanation: String,
+          relevantItems: [String],
+          excludedItems: [String],
           enabled: Boolean
         },
         eligibility: {
@@ -113,6 +122,9 @@ const applicantRankingSchema = new mongoose.Schema(
           percentage: Number,
           matchedCriteria: String,
           details: String,
+          explanation: String,
+          relevantItems: [String],
+          excludedItems: [String],
           enabled: Boolean
         },
         skills: {
@@ -123,6 +135,9 @@ const applicantRankingSchema = new mongoose.Schema(
           percentage: Number,
           matchedCriteria: String,
           details: String,
+          explanation: String,
+          relevantItems: [String],
+          excludedItems: [String],
           enabled: Boolean
         },
         awards: {
@@ -133,6 +148,9 @@ const applicantRankingSchema = new mongoose.Schema(
           percentage: Number,
           matchedCriteria: String,
           details: String,
+          explanation: String,
+          relevantItems: [String],
+          excludedItems: [String],
           enabled: Boolean
         },
         relevantExperience: {
@@ -143,6 +161,9 @@ const applicantRankingSchema = new mongoose.Schema(
           percentage: Number,
           matchedCriteria: String,
           details: String,
+          explanation: String,
+          relevantItems: [String],
+          excludedItems: [String],
           enabled: Boolean
         },
         certifications: {
@@ -153,6 +174,9 @@ const applicantRankingSchema = new mongoose.Schema(
           percentage: Number,
           matchedCriteria: String,
           details: String,
+          explanation: String,
+          relevantItems: [String],
+          excludedItems: [String],
           enabled: Boolean
         }
       },
@@ -163,7 +187,7 @@ const applicantRankingSchema = new mongoose.Schema(
       calculatedAt: Date
     },
 
-    // Match analysis
+    // Match analysis (AI + rule-based)
     matchReasons: [
       {
         type: String
@@ -179,6 +203,25 @@ const applicantRankingSchema = new mongoose.Schema(
         type: String
       }
     ],
+    aiSummary: {
+      type: String
+    },
+    recommendation: {
+      type: String,
+      enum: ['strong_hire', 'hire', 'consider', 'weak_fit', 'not_recommended']
+    },
+    criteriaNotes: [
+      {
+        criterion: String,
+        comment: String
+      }
+    ],
+    scoreComposition: {
+      pdsWeight: Number,
+      aiWeight: Number,
+      pdsPercentage: Number,
+      aiScore: Number
+    },
 
     // Ranking metadata
     rank: {
@@ -251,7 +294,12 @@ applicantRankingSchema.statics.getJobRankings = async function (
   } = options;
 
   const query = { jobId };
-  if (status) query.status = status;
+  // Treat legacy "shortlisted" as pending for filters
+  if (status === 'pending') {
+    query.status = { $in: ['pending', 'shortlisted'] };
+  } else if (status) {
+    query.status = status;
+  }
 
   const sortOptions = {};
   sortOptions[sortBy] = sortOrder === 'desc' ? -1 : 1;
@@ -368,171 +416,539 @@ applicantRankingSchema.statics.recalculateJobRankings = async function (jobId) {
   return savedRankings;
 };
 
+// Merge AI per-criterion notes into PDS breakdown for display
+function mergeCriteriaExplanations(pdsBreakdown, criteriaNotes) {
+  if (!pdsBreakdown?.criteriaScores) return pdsBreakdown;
+
+  const notesMap = {};
+  if (Array.isArray(criteriaNotes)) {
+    for (const note of criteriaNotes) {
+      if (note?.criterion && note?.comment) {
+        notesMap[String(note.criterion)] = String(note.comment).slice(0, 600);
+      }
+    }
+  }
+
+  for (const [key, criterion] of Object.entries(pdsBreakdown.criteriaScores)) {
+    if (!criterion || criterion.enabled === false) continue;
+    if (!criterion.explanation && criterion.details) {
+      criterion.explanation = criterion.details;
+    }
+    if (notesMap[key]) {
+      criterion.aiInsight = notesMap[key];
+    }
+  }
+
+  return pdsBreakdown;
+}
+
+function normalizePdsPercentage(pdsBreakdown) {
+  if (!pdsBreakdown) return null;
+  return Math.min(
+    100,
+    Math.max(
+      0,
+      Number(
+        pdsBreakdown.percentage != null
+          ? pdsBreakdown.percentage
+          : pdsBreakdown.maxPossibleScore > 0
+            ? (pdsBreakdown.totalScore / pdsBreakdown.maxPossibleScore) * 100
+            : pdsBreakdown.totalScore
+      )
+    )
+  );
+}
+
+/**
+ * Differentiated fit estimate when OpenAI is skipped or unavailable.
+ * Uses skills overlap, experience, certifications, and PDS/algorithmic signals.
+ */
+function estimateProfileAiScore(profile, job, pdsPercentage, algorithmicScore) {
+  const jobSkills = (job.skills || []).map(skill => String(skill).toLowerCase());
+  const profileSkills = (profile.skills || []).map(skill =>
+    String(skill).toLowerCase()
+  );
+  let skillOverlap = 0;
+  for (const jobSkill of jobSkills) {
+    if (
+      profileSkills.some(
+        profileSkill =>
+          profileSkill.includes(jobSkill) || jobSkill.includes(profileSkill)
+      )
+    ) {
+      skillOverlap += 1;
+    }
+  }
+  const skillRatio = jobSkills.length ? skillOverlap / jobSkills.length : 0.5;
+  const expYears = Number(
+    profile.relevantYears ?? profile.totalYears ?? profile.yearsOfExperience ?? 0
+  );
+  const minExp = Math.max(1, Number(job.minExperience) || 2);
+  const expFactor = Math.min(1, expYears / minExp);
+  const certs = profile.certifications || profile.certification || [];
+  const certBonus = Math.min(0.1, (Array.isArray(certs) ? certs.length : 0) * 0.035);
+  const eduBonus = (profile.education || []).length ? 0.06 : 0;
+  const basePct = (pdsPercentage ?? algorithmicScore ?? 50) / 100;
+  const seed = String(profile.email || profile.fullName || 'profile')
+    .split('')
+    .reduce((sum, char) => sum + char.charCodeAt(0), 0);
+  const jitter = ((seed % 21) - 10) / 100;
+  const raw =
+    basePct * 0.4 + skillRatio * 0.32 + expFactor * 0.14 + certBonus + eduBonus + jitter;
+  return Math.round(Math.min(97, Math.max(28, raw * 100)));
+}
+
+/**
+ * Unified score using job/company PDS criteria + optional AI (same formula as ranking).
+ */
+applicantRankingSchema.statics.computeMatchScoreFromProfile = async function (
+  profile,
+  job,
+  options = {}
+) {
+  const { includeAI = true } = options;
+  const PDSScoringService = require('../services/pdsScoring.service');
+  const scoringService = new PDSScoringService();
+  const { config: scoringConfig, source: scoringSource } =
+    await scoringService.getScoringConfig(job);
+
+  const { computeExperienceMetrics } = require('../utils/experienceRelevance');
+  const expMetrics = computeExperienceMetrics(
+    profile.workExperience || [],
+    job,
+    {
+      supplementaryExperience: profile.supplementaryExperience || []
+    }
+  );
+  profile.totalYears = expMetrics.totalYears;
+  profile.relevantYears = expMetrics.relevantYears;
+  profile.relevantRoles = expMetrics.relevantRoles;
+  profile.experienceRoles = expMetrics.roles;
+
+  let pdsBreakdown = null;
+  try {
+    pdsBreakdown = await scoringService.calculatePDSScore(profile, job);
+  } catch (error) {
+    console.error('Error calculating PDS score:', error);
+  }
+
+  const pdsPercentage = normalizePdsPercentage(pdsBreakdown);
+
+  const algorithmicScore = await this.calculateAlgorithmicScore(
+    job._id,
+    profile
+  );
+
+  let aiScore = {
+    score: 0,
+    usedAI: false,
+    reasons: [],
+    concerns: [],
+    strengths: [],
+    summary: '',
+    criteriaNotes: []
+  };
+
+  if (includeAI) {
+    const { canCallAI } = require('../utils/llmClient');
+    if (!canCallAI()) {
+      aiScore = {
+        score: 0,
+        usedAI: false,
+        reasons: ['AI skipped — daily OpenAI budget reached; using profile-based estimate.'],
+        concerns: [],
+        strengths: [],
+        summary: '',
+        criteriaNotes: []
+      };
+    } else {
+      try {
+        aiScore = await this.calculateAIScore(job._id, profile, {
+          job,
+          scoringConfig,
+          scoringSource,
+          pdsBreakdown
+        });
+      } catch (err) {
+        if (err.code === 'AI_BUDGET_EXCEEDED') {
+          aiScore = {
+            score: 0,
+            usedAI: false,
+            reasons: ['AI skipped — daily OpenAI budget reached.'],
+            concerns: [],
+            strengths: [],
+            summary: '',
+            criteriaNotes: []
+          };
+        } else {
+          throw err;
+        }
+      }
+    }
+  }
+
+  if (!aiScore.usedAI && (Number(aiScore.score) || 0) <= 0) {
+    const estimated = estimateProfileAiScore(
+      profile,
+      job,
+      pdsPercentage,
+      algorithmicScore
+    );
+    const matchedSkills = (profile.skills || []).length;
+    const relevantYears = Math.round(
+      Number(
+        profile.relevantYears ??
+          profile.totalYears ??
+          profile.yearsOfExperience ??
+          0
+      )
+    );
+    aiScore = {
+      ...aiScore,
+      score: estimated,
+      summary:
+        aiScore.summary ||
+        'Profile-based fit estimate from skills, experience, and criteria alignment.',
+      reasons: aiScore.reasons?.length
+        ? aiScore.reasons
+        : [
+            `Estimated fit from ${matchedSkills} profile skills and ${relevantYears} relevant years.`
+          ]
+    };
+  }
+
+  const aiPct = Math.min(100, Math.max(0, Number(aiScore.score) || 0));
+  const PDS_WEIGHT = 0.7;
+  const AI_WEIGHT = 0.3;
+  let overallScore;
+  if (pdsPercentage != null && aiPct > 0) {
+    overallScore = Math.round(pdsPercentage * PDS_WEIGHT + aiPct * AI_WEIGHT);
+  } else if (pdsPercentage != null) {
+    overallScore = Math.round(pdsPercentage);
+  } else if (aiScore.usedAI) {
+    overallScore = Math.round(algorithmicScore * 0.4 + aiPct * 0.6);
+  } else {
+    overallScore = Math.round(algorithmicScore);
+  }
+
+  overallScore = Math.min(100, Math.max(0, overallScore));
+
+  const criteriaNotes = Array.isArray(aiScore.criteriaNotes)
+    ? aiScore.criteriaNotes
+    : [];
+
+  if (pdsBreakdown) {
+    mergeCriteriaExplanations(pdsBreakdown, criteriaNotes);
+  }
+
+  return {
+    overallScore,
+    algorithmicScore,
+    aiScore: aiPct,
+    pdsBreakdown,
+    pdsPercentage,
+    scoringConfig,
+    scoringSource,
+    usedAI: !!aiScore.usedAI,
+    scoringBreakdown: aiScore.scoringBreakdown || {},
+    scoreComposition: {
+      pdsWeight: pdsPercentage != null ? PDS_WEIGHT : 0,
+      aiWeight:
+        aiPct > 0 ? (pdsPercentage != null ? AI_WEIGHT : 1) : 0,
+      pdsPercentage: pdsPercentage != null ? Math.round(pdsPercentage) : null,
+      aiScore: aiPct,
+      usedOpenAI: !!aiScore.usedAI
+    },
+    strengths: aiScore.strengths || [],
+    gaps: aiScore.concerns || [],
+    concerns: aiScore.concerns || [],
+    aiSummary: aiScore.summary || '',
+    matchReasons: aiScore.reasons || [],
+    criteriaNotes
+  };
+};
+
 // Static method to calculate applicant score
 applicantRankingSchema.statics.calculateApplicantScore = async function (
   application
 ) {
   const { applicantId, jobId } = application;
 
-  // Get applicant data
   const User = require('./user.model');
   const PdsExtractedData = require('./pdsExtractedData.model');
   const Resume = require('./resume.model');
+  const Document = require('./document.model');
+  const Job = require('./job.model');
 
-  const applicant = await User.findById(applicantId);
-  const pds = await PdsExtractedData.findOne({ userId: applicantId }).sort({
-    createdAt: -1
-  });
-  const resume = await Resume.findOne({ userId: applicantId }).sort({
-    createdAt: -1
-  });
+  const [applicant, pds, resume, job, latestDocs] = await Promise.all([
+    User.findById(applicantId),
+    PdsExtractedData.findOne({ userId: applicantId }).sort({ createdAt: -1 }),
+    Resume.findOne({ userId: applicantId }).sort({ createdAt: -1 }),
+    Job.findById(jobId).populate('companyId'),
+    Document.find({
+      userId: applicantId,
+      type: { $in: ['resume', 'cv', 'pds'] }
+    })
+      .sort({ createdAt: -1 })
+      .limit(5)
+      .lean()
+  ]);
 
-  // Build applicant profile (similar to job recommendations)
+  if (!job) {
+    throw new Error('Job not found for ranking');
+  }
+
   const applicantProfile = this.buildApplicantProfileFromPdsAndResume({
     user: applicant,
     pds,
-    resume
+    resume,
+    documents: latestDocs
   });
 
-  // NEW: Calculate PDS Score using customizable scoring system
-  const PDSScoringService = require('../services/pdsScoring.service');
-  const scoringService = new PDSScoringService();
-  
-  // Get job with company populated for scoring config
-  const Job = require('./job.model');
-  const job = await Job.findById(jobId).populate('companyId');
-  
-  let pdsBreakdown = null;
-  try {
-    pdsBreakdown = await scoringService.calculatePDSScore(applicantProfile, job);
-  } catch (error) {
-    console.error('Error calculating PDS score:', error);
-    // Fallback to basic scoring if PDS scoring fails
-  }
-
-  // Calculate algorithmic score (kept for backward compatibility)
-  const algorithmicScore = await this.calculateAlgorithmicScore(
-    jobId,
-    applicantProfile
+  const unified = await this.computeMatchScoreFromProfile(
+    applicantProfile,
+    job,
+    { includeAI: true }
   );
-
-  // Calculate AI score using Gemini
-  const aiScore = await this.calculateAIScore(jobId, applicantProfile);
-
-  // Use PDS score as primary, fallback to combined score
-  const overallScore = pdsBreakdown 
-    ? Math.round(pdsBreakdown.totalScore)
-    : Math.round(algorithmicScore * 0.5 + aiScore.score * 0.5);
 
   return {
     applicantId,
     jobId,
     applicationId: application._id,
-    overallScore,
-    algorithmicScore,
-    aiScore: aiScore.score,
-    // OLD scoring breakdown (backward compatibility)
+    overallScore: unified.overallScore,
+    algorithmicScore: unified.algorithmicScore,
+    aiScore: unified.aiScore,
     scoringBreakdown: {
-      experienceScore: aiScore.scoringBreakdown?.experience || 0,
-      skillsScore: aiScore.scoringBreakdown?.skills || 0,
-      educationScore: aiScore.scoringBreakdown?.education || 0,
-      locationScore: aiScore.scoringBreakdown?.location || 0,
-      atsKeywordsScore: aiScore.scoringBreakdown?.atsKeywords || 0
+      experienceScore: unified.scoringBreakdown?.experience || 0,
+      skillsScore: unified.scoringBreakdown?.skills || 0,
+      educationScore: unified.scoringBreakdown?.education || 0,
+      locationScore: unified.scoringBreakdown?.location || 0,
+      atsKeywordsScore: unified.scoringBreakdown?.atsKeywords || 0
     },
-    // NEW: PDS Score Breakdown
-    pdsScoreBreakdown: pdsBreakdown || null,
-    matchReasons: aiScore.reasons || [],
-    concerns: aiScore.concerns || [],
-    strengths: aiScore.strengths || []
+    pdsScoreBreakdown: unified.pdsBreakdown || null,
+    matchReasons: unified.matchReasons || [],
+    concerns: unified.concerns || [],
+    strengths: unified.strengths || [],
+    aiSummary: unified.aiSummary || undefined,
+    recommendation: undefined,
+    criteriaNotes: unified.criteriaNotes || [],
+    scoreComposition: unified.scoreComposition
   };
 };
 
 // Helper method to build applicant profile
 applicantRankingSchema.statics.buildApplicantProfileFromPdsAndResume =
-  function ({ user, pds, resume }) {
-    const p = pds?.data || {};
-    const r = resume?.resumeData || {};
+  function ({ user, pds, resume, documents = [] }) {
+    const p = pds?.data || pds?.normalizedData || {};
+    const r = resume?.resumeData || resume?.atsResumeData || {};
+    const pi = p.personal_information || p.personalInformation || {};
 
-    // Extract skills from multiple sources
-    const pdsSkills =
-      (p.skills && Array.isArray(p.skills) ? p.skills : []) ||
-      (p.personalInformation?.skills ? p.personalInformation.skills : []);
-    const resumeCore = Array.isArray(r.coreCompetencies)
-      ? r.coreCompetencies
-      : [];
+    const asArray = value => {
+      if (!value) return [];
+      if (Array.isArray(value)) return value;
+      if (typeof value === 'string') {
+        return value
+          .split(/[,;|]/)
+          .map(s => s.trim())
+          .filter(Boolean);
+      }
+      return [];
+    };
+
+    const pdsSkills = asArray(
+      p.skills ||
+        p.other_information?.special_skills_hobbies ||
+        pi.skills ||
+        p.otherInformation?.specialSkillsHobbies
+    );
+    const resumeCore = asArray(r.coreCompetencies || r.skills);
     const resumeTech = r.technicalSkills
       ? Object.values(r.technicalSkills).flat().filter(Boolean)
       : [];
+    const userSkills = asArray(user?.skills);
+    const documentSkills = documents.flatMap(doc =>
+      asArray(doc?.parsedData?.skills)
+    );
+    const documentCertifications = documents.flatMap(doc =>
+      asArray(doc?.parsedData?.certifications)
+    );
 
     const skills = [
-      ...new Set([...pdsSkills, ...resumeCore, ...resumeTech])
-    ].map(s => String(s).toLowerCase());
+      ...new Set(
+        [
+          ...pdsSkills,
+          ...resumeCore,
+          ...resumeTech,
+          ...userSkills,
+          ...documentSkills
+        ].map(s => String(s).toLowerCase().trim())
+      )
+    ].filter(Boolean);
 
-    // Extract education
     const education =
-      Array.isArray(r.education) && r.education.length
+      (Array.isArray(r.education) && r.education.length
         ? r.education
-        : Array.isArray(p.education)
-        ? p.education
-        : [];
+        : null) ||
+      (Array.isArray(p.educationalBackground) && p.educationalBackground.length
+        ? p.educationalBackground
+        : null) ||
+      (Array.isArray(p.educational_background) &&
+      p.educational_background.length
+        ? p.educational_background
+        : null) ||
+      (Array.isArray(p.education) && p.education.length ? p.education : []) ||
+      (Array.isArray(user?.education) ? user.education : []);
 
-    // Extract work experience
     const workExperience =
-      Array.isArray(r.workExperience) && r.workExperience.length
+      (Array.isArray(r.workExperience) && r.workExperience.length
         ? r.workExperience
-        : Array.isArray(p.workExperience)
+        : null) ||
+      (Array.isArray(p.workExperience) && p.workExperience.length
         ? p.workExperience
-        : [];
+        : null) ||
+      (Array.isArray(p.work_experience) && p.work_experience.length
+        ? p.work_experience
+        : null) ||
+      (Array.isArray(user?.experience) ? user.experience : []);
 
-    // Calculate total years of experience
-    const totalYears = this.estimateYearsFromExperience(workExperience);
+    const training =
+      p.learningAndDevelopment ||
+      p.learning_and_development ||
+      p.trainings ||
+      p.training ||
+      p.trainingSeminars ||
+      r.trainings ||
+      [];
 
-    // Extract location
+    const voluntaryWork =
+      p.voluntaryWork || p.voluntary_work || [];
+
+    const supplementaryExperience = (Array.isArray(voluntaryWork)
+      ? voluntaryWork
+      : []
+    )
+      .map(v => ({
+        positionTitle:
+          v.positionNatureOfWork ||
+          v.position_nature_of_work ||
+          v.title ||
+          '',
+        companyName: v.nameAndAddress || v.name_and_address || '',
+        from: v.from || v.startDate || '',
+        to: v.to || v.endDate || '',
+        numberOfHours: v.numberOfHours || v.number_of_hours || ''
+      }))
+      .filter(v => v.positionTitle);
+
+    const eligibility =
+      p.civilServiceEligibility ||
+      p.civil_service_eligibility ||
+      p.eligibility ||
+      r.licenses ||
+      user?.eligibility ||
+      [];
+
+    const awards =
+      p.otherInformation?.nonAcademicDistinctions ||
+      p.other_information?.non_academic_distinctions ||
+      p.awards ||
+      r.awards ||
+      [];
+
+    const certifications = [
+      ...asArray(r.certifications),
+      ...asArray(p.certifications),
+      ...asArray(user?.certification),
+      ...documentCertifications,
+      ...asArray(p.other_information?.membership_in_organizations)
+    ].filter(Boolean);
+
+    const { computeExperienceMetrics } = require('../utils/experienceRelevance');
+    const expMetrics = computeExperienceMetrics(workExperience, null, {
+      supplementaryExperience
+    });
+
     const location =
-      r.personalInfo?.address ||
-      p.personalInformation?.address ||
-      user.location ||
+      (typeof r.personalInfo?.address === 'string'
+        ? r.personalInfo.address
+        : null) ||
+      [
+        pi.residential_address?.city || pi.residentialAddress?.city,
+        pi.residential_address?.province || pi.residentialAddress?.province
+      ]
+        .filter(Boolean)
+        .join(', ') ||
+      user?.address?.city ||
+      user?.location ||
       '';
 
-    const employmentPreference = user.preferences?.employmentType || null;
-    const atsKeywords = r.atsOptimization?.industryKeywords || [];
+    const fullName =
+      [user?.firstName, user?.lastName].filter(Boolean).join(' ') ||
+      r.personalInfo?.fullName ||
+      [pi.first_name || pi.firstName, pi.last_name || pi.lastName]
+        .filter(Boolean)
+        .join(' ') ||
+      '';
+
+    const atsKeywords = asArray(
+      r.atsOptimization?.industryKeywords || r.keywords
+    );
+
+    const hasPds = !!(pds || documents.some(d => d.type === 'pds'));
+    const hasResume = !!(
+      resume || documents.some(d => d.type === 'resume' || d.type === 'cv')
+    );
 
     return {
+      fullName,
+      email: user?.email || r.personalInfo?.email || pi.email || '',
       skills,
       education,
       workExperience,
-      totalYears,
+      training: Array.isArray(training) ? training : asArray(training),
+      trainingSeminars: Array.isArray(training) ? training : asArray(training),
+      eligibility: Array.isArray(eligibility)
+        ? eligibility
+        : asArray(eligibility),
+      awards: Array.isArray(awards) ? awards : asArray(awards),
+      certifications: Array.isArray(certifications)
+        ? certifications
+        : asArray(certifications),
+      supplementaryExperience,
+      totalYears: expMetrics.totalYears,
       location,
-      employmentPreference,
-      atsKeywords
+      employmentPreference: user?.preferences?.employmentType || null,
+      atsKeywords,
+      profileCompleteness: {
+        hasPds,
+        hasResume,
+        educationCount: education.length,
+        experienceCount: workExperience.length,
+        skillCount: skills.length
+      }
     };
   };
+
+applicantRankingSchema.statics.estimateRelevantYears = function (
+  applicantProfile,
+  job
+) {
+  const { computeExperienceMetrics } = require('../utils/experienceRelevance');
+  return computeExperienceMetrics(
+    applicantProfile.workExperience || [],
+    job,
+    {
+      supplementaryExperience: applicantProfile.supplementaryExperience || []
+    }
+  ).relevantYears;
+};
 
 // Helper method to estimate years from experience
 applicantRankingSchema.statics.estimateYearsFromExperience = function (
   workExperience
 ) {
-  try {
-    return Number(
-      workExperience
-        .reduce((sum, w) => {
-          const start = this.parseDateMMYYYY(w.startDate);
-          const end =
-            w.endDate && w.endDate.toLowerCase() !== 'present'
-              ? this.parseDateMMYYYY(w.endDate)
-              : new Date();
-          if (!start) return sum;
-          const years = Math.max(
-            0,
-            (end - start) / (1000 * 60 * 60 * 24 * 365)
-          );
-          return sum + years;
-        }, 0)
-        .toFixed(1)
-    );
-  } catch {
-    return 0;
-  }
+  const { computeExperienceMetrics } = require('../utils/experienceRelevance');
+  return computeExperienceMetrics(workExperience || [], null).totalYears;
 };
 
 // Helper method to parse MM/YYYY date format
@@ -559,38 +975,30 @@ applicantRankingSchema.statics.calculateAlgorithmicScore = async function (
 
   // Education match (25% weight)
   if (job.educationLevel && applicant.education?.length) {
+    const { detectHighestEducationLevel } = require('../utils/educationMatch');
+    const highest = detectHighestEducationLevel(applicant.education);
     const jobEduLevel = job.educationLevel.toLowerCase();
-    const hasMatch = applicant.education.some(e => {
-      const degree = (e.degree || '').toLowerCase();
-      if (jobEduLevel === 'high school' && degree.includes('high school'))
-        return true;
-      if (
-        jobEduLevel === 'associate' &&
-        (degree.includes('associate') || degree.includes('diploma'))
-      )
-        return true;
-      if (
-        jobEduLevel === 'bachelor' &&
-        (degree.includes('bachelor') ||
-          degree.includes('bs') ||
-          degree.includes('ba'))
-      )
-        return true;
-      if (
-        jobEduLevel === 'master' &&
-        (degree.includes('master') ||
-          degree.includes('ms') ||
-          degree.includes('ma'))
-      )
-        return true;
-      if (
-        jobEduLevel === 'doctorate' &&
-        (degree.includes('phd') || degree.includes('doctor'))
-      )
-        return true;
-      return false;
-    });
-    if (hasMatch) score += 25;
+    const levelRank = {
+      'high school': 1,
+      associate: 2,
+      bachelor: 3,
+      master: 4,
+      doctorate: 5
+    };
+    const applicantRank =
+      highest.key === 'high_school'
+        ? 1
+        : highest.key === 'vocational'
+          ? 2
+          : highest.key === 'bachelor'
+            ? 3
+            : highest.key === 'master'
+              ? 4
+              : highest.key === 'doctorate'
+                ? 5
+                : 0;
+    const requiredRank = levelRank[jobEduLevel] || 0;
+    if (applicantRank >= requiredRank && requiredRank > 0) score += 25;
   }
 
   // Experience match (25% weight)
@@ -653,159 +1061,317 @@ applicantRankingSchema.statics.calculateAlgorithmicScore = async function (
   return Math.round(score);
 };
 
-// Helper method to calculate AI score using Gemini
+// Helper method to calculate AI score using OpenAI (grounded in job scoring criteria)
 applicantRankingSchema.statics.calculateAIScore = async function (
   jobId,
-  applicant
+  applicant,
+  options = {}
 ) {
+  const empty = {
+    score: 0,
+    scoringBreakdown: {},
+    criteriaNotes: [],
+    reasons: [],
+    concerns: [],
+    strengths: [],
+    summary: '',
+    recommendation: '',
+    usedAI: false
+  };
+
   try {
-    const { GoogleGenerativeAI } = require('@google/generative-ai');
+    const {
+      generateText,
+      parseJsonFromModelText
+    } = require('../utils/llmClient');
     const Job = require('./job.model');
 
-    const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-    const model = genAI.getGenerativeModel({ model: 'gemini-2.0-flash' });
+    const job = options.job || (await Job.findById(jobId));
+    if (!job) return empty;
 
-    const job = await Job.findById(jobId);
-    if (!job) return { score: 0, reasons: [], concerns: [], strengths: [] };
+    const scoringConfig = options.scoringConfig || null;
+    const scoringSource = options.scoringSource || 'default';
+    const pdsBreakdown = options.pdsBreakdown || null;
 
-    // Prepare candidate profile data
+    const criteriaForPrompt = scoringConfig
+      ? Object.entries(scoringConfig)
+          .filter(([, c]) => c && c.enabled !== false)
+          .map(([key, c]) => ({
+            key,
+            label: c.label,
+            weight: c.weight,
+            maxPoints: c.maxPoints,
+            description: c.description,
+            subCriteria: (c.subCriteria || [])
+              .slice(0, 6)
+              .map(s => ({ name: s.name, points: s.points }))
+          }))
+      : [];
+
+    const ruleBasedSummary = pdsBreakdown
+      ? {
+          totalScore: pdsBreakdown.totalScore,
+          maxPossibleScore: pdsBreakdown.maxPossibleScore,
+          percentage: Math.round(pdsBreakdown.percentage || 0),
+          scoringSystemUsed: pdsBreakdown.scoringSystemUsed || scoringSource,
+          criteria: Object.entries(pdsBreakdown.criteriaScores || {}).map(
+            ([key, c]) => ({
+              key,
+              label: c.label,
+              earnedPoints: c.earnedPoints,
+              maxPoints: c.maxPoints,
+              weight: c.weight,
+              matchedCriteria: c.matchedCriteria,
+              details: c.details,
+              enabled: c.enabled
+            })
+          )
+        }
+      : null;
+
+    const {
+      formatEducationForPrompt,
+      filterFalseEducationGaps,
+      hasComputingRelatedEducation,
+      detectHighestEducationLevel
+    } = require('../utils/educationMatch');
+    const {
+      buildRankingVerifiedFacts,
+      buildDeterministicSummary,
+      buildDeterministicStrengths,
+      buildDeterministicConcerns,
+      sanitizeAiAssessment
+    } = require('../utils/rankingFactsRag');
+
+    const verifiedFacts = buildRankingVerifiedFacts(
+      applicant,
+      job,
+      pdsBreakdown
+    );
+
     const candidateProfile = {
-      skills: applicant.skills || [],
-      education: applicant.education || [],
-      workExperience: applicant.workExperience || [],
-      totalYearsExperience: applicant.totalYears || 0,
-      location: applicant.location || '',
-      atsKeywords: applicant.atsKeywords || []
+      fullName: verifiedFacts.applicant.fullName,
+      email: verifiedFacts.applicant.email,
+      skills: verifiedFacts.applicant.skills,
+      education: verifiedFacts.applicant.educationRecords,
+      highestEducationLevel: verifiedFacts.applicant.highestEducationLevel,
+      highestEducationDegree: verifiedFacts.applicant.highestEducationDegree,
+      workExperience: verifiedFacts.applicant.workExperience,
+      allTrainingsListed: verifiedFacts.applicant.allTrainingsListed,
+      jobRelevantTrainings: verifiedFacts.applicant.jobRelevantTrainings,
+      allCertificationsListed: verifiedFacts.applicant.allCertificationsListed,
+      jobRelevantCertifications:
+        verifiedFacts.applicant.jobRelevantCertifications,
+      eligibility: verifiedFacts.applicant.eligibility,
+      awards: verifiedFacts.applicant.awards,
+      totalYearsExperience: verifiedFacts.applicant.totalYearsExperience,
+      relevantYearsExperience: verifiedFacts.applicant.relevantYearsExperience,
+      location: verifiedFacts.applicant.location,
+      profileCompleteness: verifiedFacts.applicant.profileCompleteness
     };
 
-    // Prepare job data
     const jobData = {
       title: job.title,
-      description: job.description || '',
-      responsibilities: job.responsibilities || '',
-      requirements: job.requirements || '',
+      description: String(job.description || '').slice(0, 2500),
+      responsibilities: String(job.responsibilities || '').slice(0, 1500),
+      requirements: String(job.requirements || '').slice(0, 1500),
       skills: job.skills || [],
+      eligibility: job.eligibility || [],
       educationLevel: job.educationLevel || '',
+      experienceLevel: job.experienceLevel || '',
       experienceYearsMin: job.experienceYearsMin || 0,
       experienceYearsMax: job.experienceYearsMax || 0,
       location: job.location || '',
       employmentType: job.employmentType || '',
-      salaryMin: job.salaryMin || 0,
-      salaryMax: job.salaryMax || 0,
+      allowsRemote: !!job.allowsRemote,
       department: job.department || ''
     };
 
-    const prompt = `You are an AI-powered ATS (Applicant Tracking System) and Job Matching Assistant for applicant ranking.
-Your task is to evaluate a candidate profile against a job posting and generate detailed ATS-style match results in JSON format.
+    const prompt = `You are an expert Philippine PESO / HR recruitment AI for SmartHire Hub.
+Evaluate ONE applicant against ONE job posting for ranking.
 
----
+## RAG MODE — VERIFIED FACTS ONLY
+You MUST treat the VERIFIED_FACTS block below as the ONLY source of truth about this applicant.
+- Do NOT invent, assume, or infer credentials, degrees, honors, years, trainings, or certifications not explicitly listed.
+- If a field is empty or zero, state that fact — never guess.
+- Use highestEducationLevel and highestEducationDegree EXACTLY as written in VERIFIED_FACTS.
+- Use totalYearsExperience and relevantYearsExperience EXACTLY as written — never claim different year counts.
+- For training/certifications, ONLY mention items under jobRelevantTrainings / jobRelevantCertifications as counted; excluded items are NOT gaps unless explicitly noted.
+- criteriaNotes comments must restate the rule-based explanation from computedScores.criteria without adding new facts.
 
-## Candidate Profile (JSON)
-${JSON.stringify(candidateProfile, null, 2)}
+Scoring source in use: ${scoringSource}
 
----
+## VERIFIED_FACTS (RAG — only cite from here)
+${JSON.stringify(verifiedFacts, null, 2)}
 
-## Job Listing (JSON)
+## Employer scoring criteria
+${JSON.stringify(criteriaForPrompt, null, 2)}
+
+## Job posting
 ${JSON.stringify(jobData, null, 2)}
 
----
+## Rules
+- Return score from 0–100 for overall FIT QUALITY (not a duplicate of rule-based points).
+- Validate against VERIFIED_FACTS only; if data is thin, say so — do not fabricate.
+- Never claim "Master's" unless highestEducationLevel says Master's Degree.
+- Never claim "Bachelor's with honors" unless honors appear in educationRecords.
+- Never claim more years of experience than totalYearsExperience.
+- Training and certifications: only job-relevant items in VERIFIED_FACTS count toward scoring.
+- CRITICAL: BSIT / Information Technology satisfies "Computer Science or related field".
+- recommendation must be one of: strong_hire, hire, consider, weak_fit, not_recommended
+- criteriaNotes MUST include one entry per enabled criterion key using exact keys: education, experience, training, eligibility, skills, awards, relevantExperience, certifications.
+- Each criteriaNotes comment must explain WHY the rule-based points were assigned using ONLY VERIFIED_FACTS.
 
-## Instructions
-1. Compare the **Candidate Profile** against the **Job Listing**.
-2. Score the job on a scale of 0–100 using this formula:
-
-**Scoring Formula:**
-- **Skills Match (40%)**: How well do the candidate's skills align with job requirements?
-- **Experience Match (25%)**: Does the candidate's experience meet/exceed requirements?
-- **Education Match (20%)**: Does the candidate's education level match job requirements?
-- **Location Compatibility (10%)**: Is the candidate's location compatible with job location?
-- **ATS Keywords (5%)**: How many relevant keywords from the candidate's ATS profile match the job?
-
-3. Generate 3-5 specific match reasons explaining why this job is a good fit.
-4. Identify any potential concerns or gaps.
-5. List key strengths of the candidate.
-
-**Return ONLY a valid JSON object with this exact structure:**
+Return ONLY valid JSON:
 {
-  "score": 85,
+  "score": 78,
+  "summary": "2-3 sentence hiring assessment using ONLY verified facts.",
+  "recommendation": "consider",
   "scoringBreakdown": {
     "experience": 20,
-    "skills": 35,
-    "education": 18,
+    "skills": 30,
+    "education": 15,
     "location": 8,
-    "atsKeywords": 4
+    "atsKeywords": 5
   },
-  "reasons": [
-    "Strong technical skills match in web development and programming languages",
-    "24+ years of experience exceeds the 2+ year requirement",
-    "Bachelor's degree matches the education requirement",
-    "Location compatibility for Metro Manila area"
+  "criteriaNotes": [
+    { "criterion": "education", "comment": "..." },
+    { "criterion": "training", "comment": "..." }
   ],
-  "concerns": [
-    "May be overqualified for this mid-level position"
-  ],
-  "strengths": [
-    "Extensive experience in software development",
-    "Strong technical skill set",
-    "Relevant education background"
-  ]
+  "reasons": ["...", "...", "..."],
+  "concerns": ["...", "..."],
+  "strengths": ["...", "..."]
 }`;
 
-    const result = await model.generateContent(prompt);
-    const response = await result.response;
-    const text = response.text();
+    const { text } = await generateText(prompt, {
+      json: true,
+      temperature: 0.1
+    });
 
-    console.log('Raw Gemini response for ranking:', text);
-
-    // Parse the JSON response
     let matchResult;
     try {
-      const jsonMatch = text.match(/\{[\s\S]*\}/);
-      if (jsonMatch) {
-        matchResult = JSON.parse(jsonMatch[0]);
-      } else {
-        matchResult = JSON.parse(text);
-      }
+      matchResult = parseJsonFromModelText(text);
     } catch (parseError) {
-      console.error('Error parsing Gemini JSON response:', parseError);
-
-      // Fallback scoring
-      matchResult = {
-        score: 50,
-        scoringBreakdown: {
-          experience: 12,
-          skills: 20,
-          education: 10,
-          location: 5,
-          atsKeywords: 3
-        },
-        reasons: ['AI analysis completed'],
-        concerns: [],
-        strengths: []
+      console.error('Error parsing OpenAI JSON response:', parseError);
+      const fallbackPct = ruleBasedSummary?.percentage ?? 50;
+      return {
+        score: fallbackPct,
+        scoringBreakdown: {},
+        criteriaNotes: Object.entries(
+          verifiedFacts.computedScores.criteria || {}
+        ).map(([key, c]) => ({
+          criterion: key,
+          comment: c.explanation || c.matchedCriteria || ''
+        })),
+        reasons: [
+          'AI response could not be parsed; used rule-based score as AI component.'
+        ],
+        concerns: buildDeterministicConcerns(verifiedFacts),
+        strengths: buildDeterministicStrengths(verifiedFacts),
+        summary: buildDeterministicSummary(verifiedFacts),
+        recommendation: fallbackPct >= 70 ? 'consider' : 'weak_fit',
+        usedAI: false
       };
     }
 
+    const score = Math.min(
+      100,
+      Math.max(0, Math.round(Number(matchResult.score) || 0))
+    );
+
+    let concerns = Array.isArray(matchResult.concerns)
+      ? matchResult.concerns.slice(0, 6)
+      : [];
+    let strengths = Array.isArray(matchResult.strengths)
+      ? matchResult.strengths.slice(0, 6)
+      : [];
+    concerns = filterFalseEducationGaps(concerns, applicant.education || []);
+    strengths = filterFalseEducationGaps(strengths, applicant.education || []);
+
+    const highest = detectHighestEducationLevel(applicant.education || []);
+    if (
+      highest.degreeText &&
+      !strengths.some(s =>
+        s.toLowerCase().includes(highest.degreeText.toLowerCase().slice(0, 12))
+      )
+    ) {
+      strengths.unshift(`Verified education: ${highest.degreeText}`);
+    }
+
+    const trainingCriterion = pdsBreakdown?.criteriaScores?.training;
+    const certCriterion = pdsBreakdown?.criteriaScores?.certifications;
+    if (trainingCriterion?.relevantItems?.length) {
+      concerns = concerns.filter(
+        c =>
+          !/no relevant training|no training|lack.*training|without training/i.test(
+            c
+          )
+      );
+    }
+    if (certCriterion?.relevantItems?.length) {
+      concerns = concerns.filter(
+        c =>
+          !/no relevant cert|no certification|lack.*cert|without cert/i.test(c)
+      );
+    }
+
+    const sanitized = sanitizeAiAssessment(
+      {
+        score,
+        scoringBreakdown: matchResult.scoringBreakdown || {},
+        criteriaNotes: Array.isArray(matchResult.criteriaNotes)
+          ? matchResult.criteriaNotes
+          : [],
+        reasons: Array.isArray(matchResult.reasons) ? matchResult.reasons : [],
+        concerns,
+        strengths,
+        summary: String(matchResult.summary || ''),
+        recommendation: matchResult.recommendation || ''
+      },
+      verifiedFacts,
+      pdsBreakdown
+    );
+
     return {
-      score: matchResult.score || 0,
-      scoringBreakdown: matchResult.scoringBreakdown || {},
-      reasons: matchResult.reasons || [],
-      concerns: matchResult.concerns || [],
-      strengths: matchResult.strengths || []
+      score: sanitized.score ?? score,
+      scoringBreakdown: sanitized.scoringBreakdown || {},
+      criteriaNotes: (sanitized.criteriaNotes || []).slice(0, 12).map(n => ({
+        criterion: String(n.criterion),
+        comment: String(n.comment).slice(0, 600)
+      })),
+      reasons: (sanitized.reasons || []).slice(0, 6),
+      concerns: sanitized.concerns || [],
+      strengths: sanitized.strengths || [],
+      summary: String(sanitized.summary || buildDeterministicSummary(verifiedFacts)).slice(0, 800),
+      recommendation: [
+        'strong_hire',
+        'hire',
+        'consider',
+        'weak_fit',
+        'not_recommended'
+      ].includes(sanitized.recommendation)
+        ? sanitized.recommendation
+        : '',
+      usedAI: true
     };
   } catch (error) {
     console.error('Error in AI ranking:', error);
+    const fallbackPct = options.pdsBreakdown
+      ? Math.round(options.pdsBreakdown.percentage || 0)
+      : 45;
     return {
-      score: 50,
-      scoringBreakdown: {
-        experience: 12,
-        skills: 20,
-        education: 10,
-        location: 5,
-        atsKeywords: 3
-      },
-      reasons: ['AI analysis unavailable'],
-      concerns: [],
-      strengths: []
+      score: fallbackPct,
+      scoringBreakdown: {},
+      reasons: [],
+      concerns: [
+        error.message?.includes('OPENAI_API_KEY')
+          ? 'OpenAI API key is not configured — ranking used rule-based scores only.'
+          : 'AI analysis unavailable — ranking used rule-based scores only.'
+      ],
+      strengths: [],
+      summary: '',
+      recommendation: '',
+      usedAI: false
     };
   }
 };

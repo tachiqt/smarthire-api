@@ -1,5 +1,12 @@
 # See https://help.github.com/articles/ignoring-files/ for more about ignoring files.
 
+# Local AI / Spec Kit tooling (not for client repos)
+.cursor/
+.specify/
+AGENTS.md
+CLAUDE.md
+.github/copilot-instructions.md
+
 # dependencies
 /node_modules
 
@@ -18,6 +25,19 @@ yarn-error.log*
 
 # env files
 .env*
+!.env.example
+
+# local / generated junk
+body.txt
+body2.txt
+*.log
+firebase-debug.log
+.DS_Store
+Thumbs.db
+
+# runtime uploads & seed artifacts (never push PII / demo passwords)
+/uploads/**
+!/uploads/.gitkeep
 
 # vercel
 .vercel

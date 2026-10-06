@@ -1,0 +1,18 @@
+# Run Firestore ODM verification on GCP (uses project ADC).
+steps:
+  - name: node:20-bookworm
+    entrypoint: bash
+    env:
+      - USE_FIRESTORE=1
+      - GCLOUD_PROJECT=$PROJECT_ID
+      - GOOGLE_CLOUD_PROJECT=$PROJECT_ID
+      - FIREBASE_PROJECT_ID=$PROJECT_ID
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        npm ci
+        node scripts/verify-firestore-odm.js
+
+options:
+  logging: CLOUD_LOGGING_ONLY

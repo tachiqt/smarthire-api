@@ -4,6 +4,10 @@ const EmailCampaign = require('../models/emailCampaign.model');
 const User = require('../models/user.model');
 const Job = require('../models/job.model');
 const emailService = require('../services/email.service');
+const {
+  sendCampaignById,
+  resolveCampaignRecipients
+} = require('../services/campaign-email.service');
 const { auth, authorize } = require('../middleware/auth.middleware');
 const { getCampaignTemplate } = require('../templates/email.templates');
 
@@ -33,6 +37,59 @@ router.get('/', auth, authorize('admin'), async (req, res) => {
     });
   } catch (error) {
     res.status(500).json({ message: 'Error fetching campaigns', error: error.message });
+  }
+});
+
+// Get campaign statistics
+router.get('/stats/overview', auth, authorize('admin'), async (req, res) => {
+  try {
+    const totalCampaigns = await EmailCampaign.countDocuments();
+    const sentCampaigns = await EmailCampaign.countDocuments({ status: 'sent' });
+    const scheduledCampaigns = await EmailCampaign.countDocuments({ status: 'scheduled' });
+    const draftCampaigns = await EmailCampaign.countDocuments({ status: 'draft' });
+
+    // Get total emails sent
+    const campaigns = await EmailCampaign.find({ status: 'sent' });
+    const totalEmailsSent = campaigns.reduce((sum, c) => sum + (c.stats.sent || 0), 0);
+    const totalEmailsFailed = campaigns.reduce((sum, c) => sum + (c.stats.failed || 0), 0);
+
+    res.json({
+      totalCampaigns,
+      sentCampaigns,
+      scheduledCampaigns,
+      draftCampaigns,
+      totalEmailsSent,
+      totalEmailsFailed,
+      successRate: totalEmailsSent > 0 
+        ? ((totalEmailsSent / (totalEmailsSent + totalEmailsFailed)) * 100).toFixed(2)
+        : 0
+    });
+  } catch (error) {
+    res.status(500).json({ message: 'Error fetching statistics', error: error.message });
+  }
+});
+
+// Get email template by campaign type
+router.get('/templates/:type', auth, authorize('admin'), async (req, res) => {
+  try {
+    const { type } = req.params;
+    const validTypes = ['newsletter', 'job_alert', 'reminder', 'announcement', 'custom'];
+    
+    if (!validTypes.includes(type)) {
+      return res.status(400).json({ 
+        message: 'Invalid template type', 
+        validTypes 
+      });
+    }
+    
+    const template = getCampaignTemplate(type);
+    
+    res.json({
+      type,
+      template
+    });
+  } catch (error) {
+    res.status(500).json({ message: 'Error fetching template', error: error.message });
   }
 });
 
@@ -146,105 +203,31 @@ router.post('/recipients/count', auth, authorize('admin'), async (req, res) => {
 // Send campaign immediately
 router.post('/:id/send', auth, authorize('admin'), async (req, res) => {
   try {
-    const campaign = await EmailCampaign.findById(req.params.id)
-      .populate('attachedJobs');
-
-    if (!campaign) {
-      return res.status(404).json({ message: 'Campaign not found' });
-    }
-
-    if (campaign.status === 'sent') {
-      return res.status(400).json({ message: 'Campaign already sent' });
-    }
-
-    // Update status to sending
-    campaign.status = 'sending';
-    await campaign.save();
-
-    // Get recipients
-    let recipients = [];
-    if (campaign.recipients.type === 'all') {
-      recipients = await User.find({ isActive: true }).select('email firstName');
-    } else if (campaign.recipients.type === 'applicants') {
-      recipients = await User.find({ role: 'applicant', isActive: true }).select('email firstName');
-    } else if (campaign.recipients.type === 'employers') {
-      recipients = await User.find({ role: 'employer', isActive: true }).select('email firstName');
-    } else if (campaign.recipients.type === 'custom') {
-      recipients = campaign.recipients.customEmails.map(email => ({ email, firstName: 'User' }));
-    }
-
-    campaign.stats.totalRecipients = recipients.length;
-
-    // Send emails
-    let sentCount = 0;
-    let failedCount = 0;
-
-    for (const recipient of recipients) {
-      try {
-        // Generate email HTML based on template
-        let emailHtml = campaign.content;
-        
-        // Replace placeholders
-        emailHtml = emailHtml.replace(/{{firstName}}/g, recipient.firstName || 'User');
-        emailHtml = emailHtml.replace(/{{email}}/g, recipient.email);
-
-        // Add attached jobs if any
-        if (campaign.attachedJobs && campaign.attachedJobs.length > 0) {
-          let jobsHtml = '<div style="margin-top: 20px;"><h3>Featured Jobs:</h3>';
-          campaign.attachedJobs.forEach(job => {
-            jobsHtml += `
-              <div style="border: 1px solid #e5e7eb; border-radius: 8px; padding: 15px; margin: 10px 0;">
-                <h4>${job.title}</h4>
-                <p>${job.description ? job.description.substring(0, 150) + '...' : ''}</p>
-                <a href="${process.env.CLIENT_URL}/jobs/${job._id}" style="color: #3b82f6;">View Job</a>
-              </div>
-            `;
-          });
-          jobsHtml += '</div>';
-          emailHtml += jobsHtml;
-        }
-
-        const result = await emailService.sendCustomEmail(
-          recipient.email,
-          campaign.subject,
-          emailHtml
-        );
-
-        if (result.success) {
-          sentCount++;
-        } else {
-          failedCount++;
-        }
-      } catch (error) {
-        console.error(`Failed to send to ${recipient.email}:`, error);
-        failedCount++;
-      }
-    }
-
-    // Update campaign stats
-    campaign.stats.sent = sentCount;
-    campaign.stats.failed = failedCount;
-    campaign.status = 'sent';
-    campaign.sentDate = new Date();
-    await campaign.save();
-
+    const stats = await sendCampaignById(req.params.id);
     res.json({
       message: 'Campaign sent successfully',
-      stats: {
-        total: recipients.length,
-        sent: sentCount,
-        failed: failedCount
-      }
+      stats
     });
   } catch (error) {
-    // Update campaign status to failed
-    await EmailCampaign.findByIdAndUpdate(req.params.id, { status: 'failed' });
-    res.status(500).json({ message: 'Error sending campaign', error: error.message });
+    const status = error.status || 500;
+    if (status === 500) {
+      try {
+        await EmailCampaign.findByIdAndUpdate(req.params.id, {
+          status: 'failed'
+        });
+      } catch {
+        /* ignore */
+      }
+    }
+    res.status(status).json({
+      message: error.message || 'Error sending campaign',
+      error: error.message
+    });
   }
 });
 
-// Schedule campaign
-router.post('/:id/schedule', auth, async (req, res) => {
+// Schedule campaign (admin only)
+router.post('/:id/schedule', auth, authorize('admin'), async (req, res) => {
   try {
     const { scheduledDate } = req.body;
     const campaign = await EmailCampaign.findById(req.params.id);
@@ -254,7 +237,9 @@ router.post('/:id/schedule', auth, async (req, res) => {
     }
 
     if (new Date(scheduledDate) <= new Date()) {
-      return res.status(400).json({ message: 'Scheduled date must be in the future' });
+      return res
+        .status(400)
+        .json({ message: 'Scheduled date must be in the future' });
     }
 
     campaign.scheduledDate = scheduledDate;
@@ -266,77 +251,35 @@ router.post('/:id/schedule', auth, async (req, res) => {
       campaign
     });
   } catch (error) {
-    res.status(500).json({ message: 'Error scheduling campaign', error: error.message });
+    res
+      .status(500)
+      .json({ message: 'Error scheduling campaign', error: error.message });
   }
 });
 
-// Get campaign statistics
-router.get('/stats/overview', auth, async (req, res) => {
+// Test email (promo/event preview)
+router.post('/test', auth, authorize('admin'), async (req, res) => {
   try {
-    const totalCampaigns = await EmailCampaign.countDocuments();
-    const sentCampaigns = await EmailCampaign.countDocuments({ status: 'sent' });
-    const scheduledCampaigns = await EmailCampaign.countDocuments({ status: 'scheduled' });
-    const draftCampaigns = await EmailCampaign.countDocuments({ status: 'draft' });
+    const { email, subject, content, attachedJobs } = req.body;
 
-    // Get total emails sent
-    const campaigns = await EmailCampaign.find({ status: 'sent' });
-    const totalEmailsSent = campaigns.reduce((sum, c) => sum + (c.stats.sent || 0), 0);
-    const totalEmailsFailed = campaigns.reduce((sum, c) => sum + (c.stats.failed || 0), 0);
-
-    res.json({
-      totalCampaigns,
-      sentCampaigns,
-      scheduledCampaigns,
-      draftCampaigns,
-      totalEmailsSent,
-      totalEmailsFailed,
-      successRate: totalEmailsSent > 0 
-        ? ((totalEmailsSent / (totalEmailsSent + totalEmailsFailed)) * 100).toFixed(2)
-        : 0
-    });
-  } catch (error) {
-    res.status(500).json({ message: 'Error fetching statistics', error: error.message });
-  }
-});
-
-// Test email
-router.post('/test', auth, async (req, res) => {
-  try {
-    const { email, subject, content } = req.body;
-
-    const result = await emailService.sendCustomEmail(email, subject, content);
+    const result = await emailService.sendCampaign(
+      email,
+      subject || 'SmartHire Hub test',
+      content || '<p>Test promo / event email</p>',
+      attachedJobs || []
+    );
 
     if (result.success) {
       res.json({ message: 'Test email sent successfully' });
     } else {
-      res.status(500).json({ message: 'Failed to send test email', error: result.error });
+      res
+        .status(500)
+        .json({ message: 'Failed to send test email', error: result.error });
     }
   } catch (error) {
-    res.status(500).json({ message: 'Error sending test email', error: error.message });
-  }
-});
-
-// Get email template by campaign type
-router.get('/templates/:type', auth, authorize('admin'), async (req, res) => {
-  try {
-    const { type } = req.params;
-    const validTypes = ['newsletter', 'job_alert', 'reminder', 'announcement', 'custom'];
-    
-    if (!validTypes.includes(type)) {
-      return res.status(400).json({ 
-        message: 'Invalid template type', 
-        validTypes 
-      });
-    }
-    
-    const template = getCampaignTemplate(type);
-    
-    res.json({
-      type,
-      template
-    });
-  } catch (error) {
-    res.status(500).json({ message: 'Error fetching template', error: error.message });
+    res
+      .status(500)
+      .json({ message: 'Error sending test email', error: error.message });
   }
 });
 

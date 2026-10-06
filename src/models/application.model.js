@@ -70,5 +70,7 @@ applicationSchema.index({ applicantId: 1 });
 applicationSchema.index({ status: 1 });
 applicationSchema.index({ jobId: 1, applicantId: 1 }, { unique: true });
 applicationSchema.index({ matchScore: 1 });
+applicationSchema.index({ createdAt: -1 });
+applicationSchema.index({ jobId: 1, status: 1 });
 
 module.exports = mongoose.model('Application', applicationSchema);
